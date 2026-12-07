@@ -160,7 +160,7 @@ Limits (from the code):
 | RPU with no display-management metadata | Not verified. FFmpeg's fix for the default matrix in that case (commit 5986d30314) is not in n8.1.4. |
 | Enhancement layer, NLQ | Not done. Profile 5 has no enhancement layer. |
 | Chroma | Upsampled by nearest sample before the conversion (libplacebo interpolates). |
-| Cost | About 110 ms of CPU for each 1080p frame. A 30 s 1080p file takes 149 s instead of 42 s. Inferred: at this speed, a 1080p profile 5 video longer than about 4 minutes does not finish inside the 20 min transcode limit, and a 4K one about 4 times less. |
+| Cost | Measured on a 30 s 1080p clip: 149 s wall and 373 s CPU, against 42 s and 171 s for the same clip as profile 8.1. Inferred: the CPU budget of a transcode (20 min × 2 threads + 30 s = 2,430 s) ends after about 3 min of 1080p profile 5 video (SIGXCPU, 500), and the time limit after about 4 min; a 4K video about 4 times less. |
 
 ## Threads
 
@@ -168,7 +168,7 @@ FFmpeg runs as a pipeline: demuxer, decoder, filter graph, encoder and muxer run
 `MMP_WORKER_THREADS` sets the threads of **each** stage: the decoder (`threads` codec option), the filter graph
 (FFmpeg's CPU count), x264, the profile 5 filter, and libvips concurrency. So one job uses more cores than
 `MMP_WORKER_THREADS`. Measured on a 4K HLG transcode at 2 threads: filter graph 1.6 cores, HEVC decoder 1.7, x264
-1.0, total about 4.3 cores.
+1.0, total about 4.3 cores. The 8K to 1080 transcode used 443 s of CPU in 151.5 s (2.9 cores).
 
 A hard CPU limit for each worker is not possible inside a pod (no cgroup for each process). Set the CPU limit of
 the pod.

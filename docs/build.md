@@ -32,18 +32,34 @@ Built from source in `cstack` (pinned by git tag):
 | Library | Version | Licence | Use | Notes |
 |---|---|---|---|---|
 | FFmpeg | n8.1.4 | LGPL 2.1+, GPL with `--enable-gpl` | all video ops, probe | `--disable-autodetect`, no network, no programs other than `ffmpeg`/`ffprobe` (only for the tests) |
-| x264 | branch `stable` | GPL 2+ | H.264 encoder | **Not pinned to a commit**: the branch moves. |
+| x264 | branch `stable` | GPL 2 or later | H.264 encoder | **Not pinned to a commit**: the branch moves. |
 | zimg | release-3.0.6 | WTFPL | `zscale` (HDR tonemap) | |
 | dav1d | 1.5.3 | BSD 2-clause | AV1 decoder (FFmpeg and libheif) | |
 | libffi | v3.8.2 | MIT | glib's gobject | Alpine has no static package |
-| libexif | v0.6.26 | LGPL 2.1+ | libvips EXIF | |
-| libheif | v1.23.7 | LGPL 3+ | HEIC (libde265), AVIF (dav1d) | Decoders only, no plugin loading |
+| libexif | v0.6.26 | LGPL 2.1 | libvips EXIF | |
+| libheif | v1.23.7 | LGPL 3 | HEIC (libde265), AVIF (dav1d) | Decoders only, no plugin loading |
 | libvips | v8.18.2 | LGPL 2.1+ | image header, thumbnail | `-Dmodules=disabled`: heif and the others are linked, not loaded |
 | ImageMagick | 7.1.2-36 | ImageMagick licence (Apache 2.0 style) | `magick_normalize` | Q16 HDRI, `--without-modules`, `--enable-zero-configuration`, no OpenMP, no delegates |
 
-From Alpine 3.24 `-static` packages (**not pinned**: the version is what Alpine 3.24 has at build time): zlib,
-libwebp, libpng, libjpeg-turbo, lcms2, libde265, glib, gettext, util-linux (libmount, libblkid), pcre2, expat,
-libeconf. Plus musl and libstdc++ of the toolchain.
+From Alpine 3.24 `-static` packages (**not pinned**: the version is what Alpine 3.24 has at build time). Versions
+and licences (from `apk info --license`) at the last build:
+
+| Package | Version | Licence |
+|---|---|---|
+| libde265 | 1.1.3 | LGPL 3 or later |
+| glib | 2.88.4 | LGPL 2.1 or later |
+| gettext (libintl) | 1.0 | LGPL 2.1 or later (the library) |
+| util-linux (libmount, libblkid) | 2.42.3 | LGPL 2.1 or later (the libraries) |
+| libeconf | 0.8.3 | MIT |
+| zlib | 1.4 | Zlib |
+| libwebp | 1.6.0 | BSD 3-clause |
+| libpng | 1.6.59 | Libpng |
+| libjpeg-turbo | 3.1.3 | BSD 3-clause, IJG, Zlib |
+| lcms2 | 2.19 | MIT |
+| pcre2 | 10.49 | BSD 3-clause |
+| expat | 2.11.0 | MIT |
+
+Plus musl (MIT) and libstdc++ (GPL 3 with the runtime exception) of the toolchain.
 
 Rust crates (`Cargo.toml`, `Cargo.lock`):
 
@@ -76,10 +92,12 @@ These were needed to get one static executable. Keep them when you change the Do
 
 ## Licence
 
-x264 is GPL 2+ and is linked statically, so the executable is under the GPL when it is given to other parties. An
-internal service is not distribution.
+x264 is GPL 2 or later, and FFmpeg is built with `--enable-gpl`. libheif and libde265 are LGPL 3. All are linked
+statically, so the executable as a whole is under **GPL 3 or later** when it is given to other parties (GPL 2 or
+later code combined with LGPL 3 code). An internal service is not distribution. This is a reading of the licence
+texts, not legal advice.
 
-`src/dovi.rs` is a port of libplacebo code (LGPL 2.1+). LGPL 2.1+ code can be part of a GPL program.
+`src/dovi.rs` is a port of libplacebo code (LGPL 2.1 or later), which can be part of a GPL program.
 
 The sample files of the tests are not in the repo. `tests/samples/urls.json` has only their URLs; each file has the
 licence of its source.

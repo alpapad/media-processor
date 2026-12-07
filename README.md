@@ -54,5 +54,5 @@ of the pod (one job uses more cores than `MMP_WORKER_THREADS`); `terminationGrac
 
 ## Licence note
 
-x264 is GPL and is linked statically, so the executable is under the GPL when it is given to other parties. An
-internal service is not distribution. Details: [docs/build.md](docs/build.md#licence).
+x264 (GPL 2 or later) and libheif and libde265 (LGPL 3) are linked statically, so the executable is under the GPL 3
+or later when it is given to other parties. An internal service is not distribution. Details: [docs/build.md](docs/build.md#licence).

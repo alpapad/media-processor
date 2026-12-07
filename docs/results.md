@@ -74,16 +74,21 @@ Extra sets:
 
 2026-12-08, 8dcf506.
 
-The same clip exists as profile 5 and as profile 8.1 (which has an HDR10 base layer that is correct without the
-RPU). SSIM of the transcoded profile 5 output against the profile 8.1 output:
+Each clip exists as profile 5 and as profile 8.1 (which has an HDR10 base layer that is correct without the RPU).
+SSIM of the transcoded profile 5 output (`transcode_mp4`, cap 1080) against the profile 8.1 output:
 
-| Clip | Y | U | V |
-|---|---|---|---|
-| Jellyfin 4K, before 8dcf506 (no conversion) | — | 0.854 | — |
-| Jellyfin 4K, 8dcf506 | 0.982 | 0.985 | 0.986 |
-| Jellyfin 1080p, 8dcf506 | 0.995 | 0.995 | 0.995 |
+| Clip | Binary | Y | U | V |
+|---|---|---|---|---|
+| PhotoPrism `glass-blowing2-dolby-vision-profile-5-frag.mp4` | 15ea7bb (no conversion) | 0.951 | 0.854 | 0.943 |
+| the same | 8dcf506 | 0.982 | 0.985 | 0.986 |
+| Jellyfin `Test_Jellyfin_1080p_DV_P5.mp4` (1920×1080, 30 s) | 8dcf506 | 0.995 | 0.995 | 0.993 |
 
-Cost: about 110 ms of CPU for each 1080p frame. A 30 s 1080p file takes 149 s instead of 42 s.
+Cost, Jellyfin 1080p clip, 30 s: profile 5 149.4 s wall and 373 s CPU; the same clip as profile 8.1 41.8 s wall
+and 171 s CPU. So the conversion adds about 3.6 s of wall time and 6.7 s of CPU for each second of 1080p video.
+Peak RSS was the same (426 and 428 MB).
+
+These numbers come from single commands in the session (the ffmpeg `ssim` filter in the `mmp-cstack` image). No
+result file was kept, only the output videos and pictures.
 
 ## Memory (2026-12-08, 15ea7bb)
 
@@ -97,10 +102,11 @@ Inputs:
 | Type | Files | File size mean / median | Width mean / median | Height mean / median | Duration mean / median |
 |---|---|---|---|---|---|
 | video | 400 (328 with a size in the probe) | 11.4 / 0.2 MB | 1,029 / 640 | 641 / 360 | 17.4 / 2.7 s (327 with a valid duration) |
-| image | 103 | 2.4 / 0.2 MB | 2,041 / 1,204 | 1,632 / 1,024 | |
+| image | 149 (103 that libvips could read) | 2.4 / 0.2 MB | 2,041 / 1,204 | 1,632 / 1,024 | |
 | audio | 1 | 1.0 MB | | | 59.3 s |
 
-The samples are test files: most are small and short. Production uploads (phone videos, 1080p and 4K, 10–60 s) are
+The size statistics come from the files that the service could read. The BBC samples were not in this run (they
+came later). The samples are test files: most are small and short. Production uploads (phone videos, 1080p and 4K, 10–60 s) are
 larger than the median here. Two files have a wrong duration in their header (an OGV and an IVF file); they are not
 in the duration numbers.
 
@@ -144,9 +150,21 @@ CPU seconds for each second of video (ok ops, files with a valid duration of 1 s
 | transcode full size | | | | | 1.42 |
 | decodes | | | | | 0.34 |
 
-Whole service (server + 4 busy workers): max RSS 6,663 MB; 377 MB at the end.
+Whole service (server + 4 workers, sampled every 0.2 s): max RSS 6,663 MB (4 jobs at the same time on the largest
+files); 270–440 MB in the last samples, while the last jobs ran.
 
-Leaks: worker RSS after a job stays at about 40–60 MB; see the soak tests above.
+Leaks: the RSS of each worker after each op (no recycling):
+
+| Worker | Ops | After op 1 | After op 50 | After op 200 | After op 500 | Last | Max |
+|---|---|---|---|---|---|---|---|
+| 1 | 884 | 15 MB | 33 | 38 | 40 | 42 | 42 |
+| 2 | 943 | 15 | 30 | 36 | 39 | 42 | 42 |
+| 3 | 963 | 15 | 44 | 56 | 59 | 60 | 60 |
+| 4 | 1,012 | 15 | 48 | 59 | 62 | 63 | 63 |
+
+A warm-up to about 40 MB, then flat: no leak. Workers 3 and 4 have a plateau about 20 MB higher: their 4th op was
+an 8K transcode at full size, and the memory allocator keeps some of that memory. Recycling (`MMP_WORKER_MAX_RSS_MB`)
+handles such a step.
 
 Failed ops (869 of 3,802) are inputs, not the service: files with no video stream (47 for each video op), streams
 that FFmpeg cannot decode ("decode error rate exceeded", 37 for each video op), image formats that the build does
@@ -156,5 +174,5 @@ not have (JPEG 2000, some BMP, AVIF sequences: 46 for each image op), and remux 
 
 Not measured yet. `tests/throughput.py` needs a quiet machine. Until then, an estimate **inferred** from the CPU
 time above (not measured): a 1080p `transcode_mp4` capped at 1080 costs about 1.75 CPU seconds for each second of
-video, so one fully used CPU core converts about 34 minutes of 1080p video in an hour, and about 12 minutes of 4K
+video (profile 5 adds about 6.7), so one fully used CPU core converts about 34 minutes of 1080p video in an hour, and about 12 minutes of 4K
 video. Memory, I/O and the pipeline stages that wait for each other make the real number lower.

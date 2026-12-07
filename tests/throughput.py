@@ -90,7 +90,10 @@ try:
         p = ((d.get("results") or [{}])[0].get("result")) or {}
         v = p.get("video") or {}
         w, h, secs = v.get("width") or 0, v.get("height") or 0, p.get("duration_seconds") or 0
-        if v.get("decodable") and 720 <= min(w, h) <= 2160 and 5 <= secs <= 120:
+        # Dolby Vision profile 5 is left out: its CPU conversion is about 3.5 times slower, so a few files would
+        # decide the result. Measure it on its own.
+        p5 = (v.get("dolby_vision") or {}).get("profile") == 5
+        if v.get("decodable") and not p5 and 720 <= min(w, h) <= 2160 and 5 <= secs <= 120:
             audio = next((a["index"] for a in p.get("audio_streams", []) if a.get("decodable")), None)
             cands.append({"file": name, "w": w, "h": h, "secs": secs, "codec": v.get("codec"), "audio": audio,
                           "bytes": m["bytes"]})

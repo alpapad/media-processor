@@ -12,7 +12,8 @@ Each claim about core or about the service has a tag:
 |---|---|
 | The callers and the service share a file system (a volume): requests carry local paths. Presigned URLs are not done. | not verified (production layout) |
 | The service runs on the internal network only. There is no authentication; `MMP_ROOT` limits the paths. | not verified |
-| Production runs on Kubernetes, x86_64, with no GPU. So no Vulkan, no libplacebo, no hardware encoders. | from the user |
+| Production runs on Kubernetes. | from the user |
+| The production nodes are x86_64 and have no GPU. So no Vulkan, no libplacebo, no hardware encoders. | not verified |
 | Production uploads are mostly phone videos: H.264 or HEVC, 1080p or 4K, some HDR (HLG, Dolby Vision 8.4), 10–60 s. | not verified |
 | The ops and their filter strings are core's: they are ported from the commands of `FfmpegRunner`, `VipsRunner` and `MagickRunner`. | inferred (ported command; unit tests compare the strings) |
 | The outputs are equal to the `ffmpeg` CLI's outputs for the same command, to the eye. | measured in the spike: PSNR 42.9 dB, size −3 %, not byte-identical (`spikes/ez-ffmpeg/RESULTS.md`) |
@@ -65,9 +66,9 @@ each op.
 
 | Gap | Effect | Tag | Possible fix |
 |---|---|---|---|
-| **CPU budget is too small for long jobs.** `RLIMIT_CPU` = time limit × `MMP_WORKER_THREADS` + 30 s, but one job uses about 4.3 cores at 2 threads. | A long 4K transcode can stop with SIGXCPU (500) after about 9.5 min, before its 20 min time limit. | inferred (code + measured cores); not tested | Multiply by the number of stages (for example × 3 × threads), or only use the wall-time limit. |
+| **CPU budget is too small for long jobs.** `RLIMIT_CPU` = time limit × `MMP_WORKER_THREADS` + 30 s, but one job uses about 4.3 cores at 2 threads. | A long 4K transcode can stop with SIGXCPU (500) after about 9.5 min, before its 20 min time limit. | measured cores (4.3 on a 4K HLG transcode, 2.9 on an 8K one, at 2 threads); the SIGXCPU itself not tested | Multiply by the number of stages (for example × 3 × threads), or only use the wall-time limit. |
 | **8K at full size needs more than 3 GB.** | `transcode_mp4` with no cap and `first_frame` of 8K HDR fail with "Memory allocation error" (a clean error, HTTP 200). `video_thumbnail` of 8K works at 2.9 GB, close to the limit. Before 15ea7bb, x264 could also crash (SIGSEGV, HTTP 500). | measured | Scale before the tonemap for pictures; cap the size of full-size outputs; or a larger `MMP_WORKER_MEMORY_MB` for fewer workers. |
-| **Profile 5 is slow.** About 110 ms of CPU for each 1080p frame. | A 1080p profile 5 video longer than about 4 min does not finish inside the 20 min transcode limit (inferred). | measured cost; inferred limit | A 3D lookup table for each scene (the RPU changes rarely). |
+| **Profile 5 is slow.** About 3.6 s of wall time and 6.7 s of CPU more for each second of 1080p video. | A 1080p profile 5 video longer than about 3 min stops at the CPU budget (500), and one longer than about 4 min at the time limit (inferred). | measured cost; inferred limit | A 3D lookup table for each scene (the RPU changes rarely). |
 | **Profile 5 edge cases.** No configuration record, not `yuv420p10le`, RPU with no display-management metadata. | Wrong colours, with a warning (see [architecture.md](architecture.md#dolby-vision-profile-5)). | inferred | |
 | **`magick_normalize` gives ImageMagick the raw path.** core's `MagickRunner` reads the magic bytes and sets the coder first (for example `heic:` for HEIC with a generic `ftyp` brand). | Some HEIC files that core reads can fail here. | inferred | Port core's magic-byte check. |
 | **Image formats not in the build:** JPEG XL, JPEG 2000, AVIF sequences (`.avifs`) in libvips, some BMP variants. | `vips_header` and `thumbnail` fail for them. | measured | Add the loaders if core needs them (not verified what core's hosts have). |

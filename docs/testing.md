@@ -5,7 +5,7 @@
 | Unit tests (`cargo test`) | Filter strings match core's; square pixels; filter order; PQ curves and reshaping math | The `build` image | in the build |
 | `tests/e2e.sh` | Every op on known media, and the isolation (crash, memory, timeout, busy, caller gone, recycling) | The image, `mmp-cstack` | about 1 min |
 | `tests/soak.py` | Leaks and crashes: thousands of random requests on random or real media | A running server | 20 min and more |
-| `tests/memory.py` | Peak memory and CPU of each op on each file | A running server, a media folder | hours |
+| `tests/memory.py` | Peak memory and CPU of each op on each file | A running server, a media folder | about 30 min (550 files, 4 at a time) |
 | `tests/throughput.py` | Jobs per hour at several worker counts | The binary, a media folder, a quiet machine | about 1 h |
 | `tests/verify.py` | Output quality on the most difficult files | A running server, `mmp-cstack` | 10–20 min |
 
@@ -96,7 +96,7 @@ python3 -I tests/throughput.py ./mmp <media> 40 1x2,2x2,4x2,8x2,16x1
 ```
 
 For each level it starts its own server on port 18091 and runs the same `transcode_mp4` jobs (short side capped at
-1080, core's upload path) on videos from 720p to 4K and 5 to 120 s. It gives jobs per hour, video minutes per hour,
+1080, core's upload path) on videos from 720p to 4K and 5 to 120 s (Dolby Vision profile 5 left out: its conversion is much slower). It gives jobs per hour, video minutes per hour,
 machine CPU use and the peak RSS of the service. It writes `<media>/throughput-result.json`. Run it on a quiet
 machine, on the same CPU type as production.
 
@@ -122,8 +122,8 @@ For each file it runs transcode, story, remux, video_thumbnail and first_frame, 
 - story: the canvas size; remux: the same video codec as the source;
 - pictures: they open, with the aspect ratio of the displayed source.
 
-It also makes a contact sheet for each file (`<out>/sheets/*.jpg`: source, transcode, story, thumbnail, first
-frame) to look at. It writes `<out>/verify-result.json`. The outputs stay in `<out>`; delete them after.
+It also makes a contact sheet for each file (`<out>/sheets/*.jpg`: 4 source frames on top, tonemapped like core
+when HDR, and the same 4 frames of the transcode below, at 10, 35, 60 and 85 % of the video) to look at. It writes `<out>/verify-result.json`. The outputs stay in `<out>`; delete them after.
 
 ## Sample media
 
