@@ -1,0 +1,408 @@
+//! FFmpeg (linked statically). The probe reads the structs through ffmpeg-sys-next, in one pass. The
+//! conversions are core's FfmpegRunner commands, built with ez-ffmpeg, which runs FFmpeg's own pipeline
+//! (auto-rotate, audio framing, timestamps, faststart). Only this file uses ez-ffmpeg.
+
+use std::ffi::{c_char, CStr, CString};
+
+use ez_ffmpeg::core::context::output::VSyncMethod;
+use ez_ffmpeg::{FfmpegContext, Input, Output, StreamMap};
+use ffmpeg_sys_next as sys;
+use serde_json::{json, Map, Value};
+
+use crate::job::Crop;
+
+// ---------------------------------------------------------------- probe
+
+unsafe fn text(p: *const c_char) -> Option<String> {
+    (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+}
+
+fn rational(r: sys::AVRational) -> Option<f64> {
+    (r.num > 0 && r.den > 0).then(|| (r.num as f64 / r.den as f64 * 1000.0).round() / 1000.0)
+}
+
+/// FFmpeg's CPU count for this process: every "auto" thread count follows it, including the filter graph that
+/// ez-ffmpeg always sets to auto (there is no `-filter_threads` in ez-ffmpeg).
+pub fn set_cpu_count(n: u32) {
+    unsafe { sys::av_cpu_force_count(n as i32) };
+}
+
+pub fn version() -> String {
+    unsafe { text(sys::av_version_info()) }.unwrap_or_default()
+}
+
+/// Container and every stream. Never fails because of a stream it cannot decode: `decodable` tells.
+/// `video` is the first video stream (core's `-select_streams v:0`), with core's two rotation conventions:
+/// `rotation` is clockwise (core's readRotation: the `rotate` tag, else the negated display matrix) and
+/// `matrix_rotation` is the display matrix angle (core's probeVideo: the matrix, else the negated tag).
+pub fn probe(path: &str) -> Result<Value, String> {
+    let c_path = CString::new(path).map_err(|_| "path has a zero byte")?;
+    unsafe {
+        let mut ctx: *mut sys::AVFormatContext = std::ptr::null_mut();
+        let ret = sys::avformat_open_input(&mut ctx, c_path.as_ptr(), std::ptr::null(), std::ptr::null_mut());
+        if ret < 0 {
+            return Err(format!("cannot open: {}", av_error(ret)));
+        }
+        let ret = sys::avformat_find_stream_info(ctx, std::ptr::null_mut());
+        let result = describe(ctx, ret);
+        sys::avformat_close_input(&mut ctx);
+        Ok(result)
+    }
+}
+
+unsafe fn describe(ctx: *mut sys::AVFormatContext, find_info_ret: i32) -> Value {
+    let c = &*ctx;
+    let duration = (c.duration != i64::MIN && c.duration > 0).then(|| c.duration as f64 / 1e6);
+    let mut streams = Vec::new();
+    for i in 0..c.nb_streams as usize {
+        streams.push(stream(&**c.streams.add(i)));
+    }
+    let video = streams.iter().find(|s| s["type"] == "video").cloned();
+    let audio = streams.iter().filter(|s| s["type"] == "audio").cloned().collect::<Vec<_>>();
+    let mut out = json!({
+        "format_name": text((*c.iformat).name),
+        "duration_seconds": duration,
+        "bit_rate": (c.bit_rate > 0).then_some(c.bit_rate),
+        "streams": streams,
+        "audio_streams": audio,
+        "video": video,
+    });
+    if find_info_ret < 0 {
+        out["find_stream_info_error"] = json!(av_error(find_info_ret));
+    }
+    out
+}
+
+unsafe fn stream(st: &sys::AVStream) -> Value {
+    let p = &*st.codecpar;
+    let kind = text(sys::av_get_media_type_string(p.codec_type)).unwrap_or_else(|| "unknown".into());
+    let mut m = Map::new();
+    m.insert("index".into(), json!(st.index));
+    m.insert("type".into(), json!(kind));
+    m.insert("codec".into(), json!(text(sys::avcodec_get_name(p.codec_id))));
+    m.insert("profile".into(), json!(text(sys::avcodec_profile_name(p.codec_id, p.profile))));
+    m.insert("level".into(), json!((p.level > 0).then_some(p.level)));
+    m.insert("decodable".into(), json!(!sys::avcodec_find_decoder(p.codec_id).is_null()));
+    m.insert("bit_rate".into(), json!((p.bit_rate > 0).then_some(p.bit_rate)));
+    m.insert("nb_frames".into(), json!((st.nb_frames > 0).then_some(st.nb_frames)));
+    if p.codec_type == sys::AVMediaType::AVMEDIA_TYPE_VIDEO {
+        let pix: sys::AVPixelFormat = std::mem::transmute(p.format);
+        let (rotation, matrix_rotation) = rotations(st, p);
+        let swap = rotation.is_some_and(|r| r % 180 == 90);
+        m.insert("width".into(), json!(p.width));
+        m.insert("height".into(), json!(p.height));
+        m.insert("display_width".into(), json!(if swap { p.height } else { p.width }));
+        m.insert("display_height".into(), json!(if swap { p.width } else { p.height }));
+        m.insert("rotation".into(), json!(rotation));
+        m.insert("matrix_rotation".into(), json!(matrix_rotation));
+        m.insert("pix_fmt".into(), json!(text(sys::av_get_pix_fmt_name(pix))));
+        m.insert("color_range".into(), json!(text(sys::av_color_range_name(p.color_range))));
+        m.insert("color_space".into(), json!(text(sys::av_color_space_name(p.color_space))));
+        m.insert("color_transfer".into(), json!(text(sys::av_color_transfer_name(p.color_trc))));
+        m.insert("color_primaries".into(), json!(text(sys::av_color_primaries_name(p.color_primaries))));
+        m.insert("fps".into(), json!(rational(st.avg_frame_rate).or(rational(st.r_frame_rate))));
+        m.insert("attached_pic".into(), json!(st.disposition & 0x0400 != 0));
+    } else if p.codec_type == sys::AVMediaType::AVMEDIA_TYPE_AUDIO {
+        m.insert("sample_rate".into(), json!(p.sample_rate));
+        m.insert("channels".into(), json!(p.ch_layout.nb_channels));
+    }
+    Value::Object(m)
+}
+
+/// (clockwise as core's readRotation, display-matrix angle as core's probeVideo), both 0..359.
+unsafe fn rotations(st: &sys::AVStream, p: &sys::AVCodecParameters) -> (Option<i32>, Option<i32>) {
+    let key = CString::new("rotate").unwrap();
+    let tag = sys::av_dict_get(st.metadata, key.as_ptr(), std::ptr::null(), 0);
+    let tag: Option<i32> = if tag.is_null() { None } else { text((*tag).value).and_then(|v| v.trim().parse().ok()) };
+    let sd = sys::av_packet_side_data_get(
+        p.coded_side_data,
+        p.nb_coded_side_data,
+        sys::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+    );
+    let matrix = if sd.is_null() || (*sd).size < 36 {
+        None
+    } else {
+        let angle = sys::av_display_rotation_get((*sd).data as *const i32);
+        angle.is_finite().then(|| angle.round() as i32)
+    };
+    let clockwise = tag.or(matrix.map(|a| -a)).map(|r| r.rem_euclid(360));
+    let matrix_angle = matrix.or(tag.map(|t| -t)).map(|r| r.rem_euclid(360));
+    (clockwise, matrix_angle)
+}
+
+fn av_error(code: i32) -> String {
+    let mut buf = [0 as c_char; 128];
+    unsafe {
+        sys::av_strerror(code, buf.as_mut_ptr(), buf.len());
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+
+// ---------------------------------------------------------------- filters (core's strings)
+
+const HDR_TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,\
+zscale=p=bt709,tonemap=tonemap=hable:desat=0,\
+zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+
+fn unknown_tag(tag: &str) -> bool {
+    matches!(tag.trim().to_lowercase().as_str(), "" | "unknown" | "unspecified" | "reserved")
+}
+
+/// core's buildVideoColorFilter.
+pub fn color_filter(space: &str, primaries: &str, transfer: &str) -> &'static str {
+    match transfer.trim() {
+        "arib-std-b67" | "smpte2084" => HDR_TONEMAP,
+        _ if unknown_tag(space) || unknown_tag(primaries) || unknown_tag(transfer) => {
+            "colorspace=all=bt709:iall=bt709"
+        }
+        _ => "colorspace=bt709",
+    }
+}
+
+/// core's shortEdgeCapFilter.
+fn short_edge_cap(max: u32) -> String {
+    let w = format!("2*trunc(min({max}\\,iw)/2)");
+    let h = format!("2*trunc(min({max}\\,ih)/2)");
+    format!("scale=w=if(lte(iw\\,ih)\\,{w}\\,-2):h=if(lte(iw\\,ih)\\,-2\\,{h})")
+}
+
+const STORY_W: i64 = 1080;
+const STORY_H: i64 = 1920;
+
+fn even_at_least_two(v: i64) -> i64 {
+    (v - v % 2).max(2)
+}
+
+/// core's storyCanvas.
+fn story_canvas(display: Option<(i64, i64)>, max_short_side: u32) -> String {
+    let cap = if max_short_side > 0 { STORY_W.min(max_short_side as i64) } else { STORY_W };
+    let fitted = match display {
+        Some((w, h)) => w.max(h * STORY_W / STORY_H),
+        None => cap,
+    };
+    let w = even_at_least_two(cap.min(fitted));
+    let h = even_at_least_two(w * STORY_H / STORY_W);
+    format!("{w}:{h}")
+}
+
+/// core's storyFilterGraph; the output label is `[v]`.
+fn story_graph(color: &str, frame: &str, crop: Option<Crop>, overlay: bool) -> String {
+    let crop = crop
+        .map(|c| {
+            format!(
+                "crop=iw*{:.6}:ih*{:.6}:iw*{:.6}:ih*{:.6},",
+                c.width.min(1.0 - c.left),
+                c.height.min(1.0 - c.top),
+                c.left,
+                c.top
+            )
+        })
+        .unwrap_or_default();
+    let video = format!(
+        "[0:v:0]{crop}{color},scale={frame}:force_original_aspect_ratio=decrease:force_divisible_by=2,\
+pad={frame}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
+    );
+    if !overlay {
+        return format!("{video}[v]");
+    }
+    format!(
+        "{video}[frame];[1:v:0]scale={frame}:out_color_matrix=bt709:out_range=tv,format=yuva420p[overlay];\
+[frame][overlay]overlay=0:0:format=yuv420[v]"
+    )
+}
+
+// ---------------------------------------------------------------- conversions
+
+fn run(ctx: ez_ffmpeg::error::Result<FfmpegContext>) -> Result<(), String> {
+    let ctx = ctx.map_err(|e| format!("setup: {e}"))?;
+    let scheduler = ctx.start().map_err(|e| format!("start: {e}"))?;
+    scheduler.wait().map_err(|e| format!("ffmpeg: {e}"))
+}
+
+/// core's BT709_YUV420_FASTSTART + libx264, metadata not copied (STRIP_CONTAINER_METADATA).
+fn h264_output(out: &str, crf: u32, preset: &str, threads: u32) -> Output {
+    Output::from(out)
+        .set_video_codec("libx264")
+        .set_video_codec_opt("crf", crf.to_string())
+        .set_video_codec_opt("preset", preset)
+        .set_video_codec_opt("threads", threads.to_string())
+        .set_video_codec_opt("color_primaries", "bt709")
+        .set_video_codec_opt("color_trc", "bt709")
+        .set_video_codec_opt("colorspace", "bt709")
+        .set_pix_fmt("yuv420p")
+        .set_format_opt("movflags", "+faststart")
+        .disable_auto_copy_metadata()
+}
+
+fn video_tags(probe: &Value) -> (String, String, String, Option<(i64, i64)>) {
+    let v = &probe["video"];
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let display = v["display_width"].as_i64().zip(v["display_height"].as_i64());
+    (s("color_space"), s("color_primaries"), s("color_transfer"), display)
+}
+
+pub struct Encode<'a> {
+    pub crf: u32,
+    pub preset: &'a str,
+    pub include_audio: bool,
+    pub audio_stream: Option<u32>,
+    pub max_short_side: u32,
+    pub threads: u32,
+}
+
+pub fn transcode_mp4(input: &str, out: &str, e: &Encode) -> Result<Value, String> {
+    let probe = probe(input)?;
+    let (space, primaries, transfer, _) = video_tags(&probe);
+    let mut vf = color_filter(&space, &primaries, &transfer).to_string();
+    if e.max_short_side > 0 {
+        vf = format!("{vf},{}", short_edge_cap(e.max_short_side));
+    }
+    let mut o = h264_output(out, e.crf, e.preset, e.threads).add_stream_map("0:v:0").set_video_filter(vf.clone());
+    if let (true, Some(a)) = (e.include_audio, e.audio_stream) {
+        o = o.add_stream_map(StreamMap::new(format!("0:{a}")).codec("aac"));
+    }
+    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    Ok(json!({ "filter": vf }))
+}
+
+pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &str, e: &Encode) -> Result<Value, String> {
+    let probe = probe(input)?;
+    let (space, primaries, transfer, display) = video_tags(&probe);
+    let color = color_filter(&space, &primaries, &transfer);
+    let frame = story_canvas(display, e.max_short_side);
+    let graph = story_graph(color, &frame, crop, overlay.is_some());
+    let mut b = FfmpegContext::builder().input(Input::from(input));
+    if let Some(png) = overlay {
+        b = b.input(Input::from(png));
+    }
+    let mut o = h264_output(out, e.crf, e.preset, e.threads).add_stream_map("[v]");
+    if let (true, Some(a)) = (e.include_audio, e.audio_stream) {
+        o = o.add_stream_map(StreamMap::new(format!("0:{a}")).codec("aac"));
+    }
+    run(b.filter_desc(graph.as_str()).output(o).build())?;
+    Ok(json!({ "canvas": frame, "filter_complex": graph }))
+}
+
+pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, channels: Option<u32>) -> Result<Value, String> {
+    let mut o = Output::from(out)
+        .add_stream_map_with_copy("0:v:0")
+        .set_format_opt("movflags", "+faststart")
+        .disable_auto_copy_metadata();
+    if let Some(a) = audio {
+        let spec = format!("0:{a}");
+        o = if reencode {
+            let o = o.add_stream_map(StreamMap::new(spec).codec("aac"));
+            if channels.is_some_and(|c| c > 2) { o.set_audio_channels(2) } else { o }
+        } else {
+            o.add_stream_map_with_copy(spec)
+        };
+    }
+    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    Ok(json!({}))
+}
+
+fn cut_frame(input: &str, out: &str, seek_us: Option<i64>, scale: bool, one_frame: bool) -> Result<bool, String> {
+    let mut i = Input::from(input);
+    if let Some(us) = seek_us {
+        i = i.set_start_time_us(us);
+    }
+    let mut o = Output::from(out).add_stream_map("0:v:0").set_format_opt("update", "1");
+    if scale {
+        o = o.set_video_filter("scale=320:-1");
+    }
+    if one_frame {
+        o = o.set_max_video_frames(1);
+    }
+    run(FfmpegContext::builder().input(i).output(o).build())?;
+    Ok(std::fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false))
+}
+
+/// core's makeVideoThumbnailPng: the cover frame; past the end, the last frame; on an error, the first frame.
+pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Result<Value, String> {
+    if let Some(ms) = cover_time_ms.filter(|ms| *ms > 0) {
+        match cut_frame(input, out, Some(ms as i64 * 1000), true, true) {
+            Ok(true) => return Ok(json!({ "frame": "cover" })),
+            Ok(false) => {
+                // core: -sseof -1 with -update 1, so the last frame of the last second stays.
+                let last_second = probe(input)?["duration_seconds"].as_f64().map(|d| ((d - 1.0).max(0.0) * 1e6) as i64);
+                if cut_frame(input, out, last_second, true, false).unwrap_or(false) {
+                    return Ok(json!({ "frame": "last" }));
+                }
+            }
+            Err(e) => log::warn!(target: "mmp", "cover frame failed, using the first frame: {e}"),
+        }
+    }
+    if cut_frame(input, out, None, true, true)? {
+        Ok(json!({ "frame": "first" }))
+    } else {
+        Err("ffmpeg produced an empty thumbnail".into())
+    }
+}
+
+pub fn first_frame(input: &str, out: &str) -> Result<Value, String> {
+    if cut_frame(input, out, None, false, true)? {
+        Ok(json!({}))
+    } else {
+        Err("ffmpeg produced an empty frame".into())
+    }
+}
+
+/// core's transcodeAnimatedToWebp: `-vf scale=W:-1 -an -vsync 0 -c:v libwebp -loop 0 -q:v Q -compression_level 6`.
+pub fn animated_webp(input: &str, out: &str, width: u32, quality: u32) -> Result<Value, String> {
+    let mut o = Output::from(out)
+        .add_stream_map("0:v:0")
+        .set_vsync_method(VSyncMethod::VsyncPassthrough)
+        .set_video_codec("libwebp")
+        .set_video_qscale(quality as i32)
+        .set_video_codec_opt("compression_level", "6")
+        .set_format_opt("loop", "0");
+    if width > 0 {
+        o = o.set_video_filter(format!("scale={width}:-1"));
+    }
+    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    Ok(json!({}))
+}
+
+/// core's transcodeImageToWebp: `-c:v libwebp -q:v 80`.
+pub fn image_webp(input: &str, out: &str) -> Result<Value, String> {
+    let o = Output::from(out).add_stream_map("0:v:0").set_video_codec("libwebp").set_video_qscale(80);
+    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    Ok(json!({}))
+}
+
+/// core's decodes: true when FFmpeg decodes the stream to its end. Decode warnings are in the job's `log`.
+pub fn decodes(input: &str, stream: &str) -> Result<Value, String> {
+    let o = Output::from("-").set_format("null").add_stream_map(stream.to_string());
+    let r = run(FfmpegContext::builder().input(Input::from(input)).output(o).build());
+    Ok(json!({ "decodes": r.is_ok(), "error": r.err() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_filter_matches_core() {
+        assert_eq!(color_filter("bt709", "bt709", "bt709"), "colorspace=bt709");
+        assert_eq!(color_filter("bt709", "unknown", "bt709"), "colorspace=all=bt709:iall=bt709");
+        assert_eq!(color_filter("bt2020nc", "bt2020", "arib-std-b67"), HDR_TONEMAP);
+        assert_eq!(color_filter("", "", "smpte2084"), HDR_TONEMAP);
+    }
+
+    #[test]
+    fn story_canvas_matches_core() {
+        assert_eq!(story_canvas(Some((1080, 1920)), 0), "1080:1920");
+        assert_eq!(story_canvas(Some((720, 1280)), 0), "720:1280");
+        assert_eq!(story_canvas(Some((1920, 1080)), 0), "1080:1920");
+        assert_eq!(story_canvas(Some((720, 1280)), 540), "540:960");
+        assert_eq!(story_canvas(None, 0), "1080:1920");
+    }
+
+    #[test]
+    fn short_edge_cap_matches_core() {
+        assert_eq!(
+            short_edge_cap(1080),
+            "scale=w=if(lte(iw\\,ih)\\,2*trunc(min(1080\\,iw)/2)\\,-2):h=if(lte(iw\\,ih)\\,-2\\,2*trunc(min(1080\\,ih)/2))"
+        );
+    }
+}

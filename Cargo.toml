@@ -1,13 +1,25 @@
 [package]
 name = "media-processor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "PoC: HTTP media worker. libav*, libvips and MagickWand linked; one forked process per request."
+description = "HTTP media service: FFmpeg, libvips and ImageMagick linked into one static binary; one process per job."
 publish = false
 
-# No crates: only the Rust standard library and the system C libraries (see build.rs).
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "time", "io-util", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+libc = "0.2"
+# Pinned: 0.x with breaking minor releases. Only src/ff.rs uses it.
+ez-ffmpeg = { version = "=0.20.0", features = ["static"] }
+ffmpeg-sys-next = "~9.1.1"
+
+[build-dependencies]
+pkg-config = "0.3"
 
 [profile.release]
-opt-level = 2
-debug = 1
+opt-level = 3
+lto = "thin"
+codegen-units = 4

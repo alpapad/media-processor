@@ -1,56 +1,54 @@
-//! Links the system media libraries without any crate: it runs `pkg-config` and `cc` directly.
+//! Links libvips and ImageMagick 7 (MagickWand) statically, from the prefix the Dockerfile builds
+//! (PKG_CONFIG_PATH=/opt/static/lib/pkgconfig). FFmpeg is linked by ffmpeg-sys-next the same way.
+//! With `-C target-feature=+crt-static` the linker runs with -static, so every -l resolves to a .a file.
 //!
-//! - shim.c reads the ffmpeg structs (AVFormatContext, AVStream, AVCodecParameters), so the Rust code never depends
-//!   on their memory layout. It is compiled with the ffmpeg flags into a static library.
-//! - libvips and MagickWand have plain C functions; Rust declares them itself (src/vips.rs, src/magick.rs).
+//! It also reads the ImageMagick enum values that src/magick.rs needs from the real headers (a small C program),
+//! so they can never be the values of another ImageMagick version.
 
-use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const FFMPEG: &[&str] = &["libavformat", "libavcodec", "libavutil"];
-const OTHERS: &[&str] = &["vips", "MagickWand"];
-
-fn pkg_config(args: &[&str], libs: &[&str]) -> Vec<String> {
-    let out = Command::new("pkg-config")
-        .args(args)
-        .args(libs)
-        .output()
-        .expect("pkg-config must be installed");
-    if !out.status.success() {
-        panic!("pkg-config {:?} {:?} failed: {}", args, libs, String::from_utf8_lossy(&out.stderr));
-    }
-    String::from_utf8(out.stdout).unwrap().split_whitespace().map(str::to_owned).collect()
-}
-
 fn main() {
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=src/shim.c");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    pkg_config::Config::new().statik(true).probe("vips").expect("pkg-config: vips");
+    let magick = pkg_config::Config::new()
+        .statik(true)
+        .probe("MagickWand-7.Q16HDRI")
+        .expect("pkg-config: MagickWand-7.Q16HDRI");
+    // libheif, zimg and ImageMagick have C++ parts.
+    println!("cargo:rustc-link-lib=stdc++");
 
-    // 1. shim.c -> libmmpshim.a
-    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    let object = out_dir.join("shim.o");
-    let status = Command::new(&cc)
-        .args(["-c", "-O2", "-fPIC", "-Wall", "-Wno-deprecated-declarations", "src/shim.c", "-o"])
-        .arg(&object)
-        .args(pkg_config(&["--cflags"], FFMPEG))
-        .status()
-        .expect("a C compiler must be installed");
-    assert!(status.success(), "compiling src/shim.c failed");
-    let archive = out_dir.join("libmmpshim.a");
-    let _ = std::fs::remove_file(&archive);
-    let status = Command::new("ar").arg("rcs").arg(&archive).arg(&object).status().expect("ar must be installed");
-    assert!(status.success(), "ar failed");
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=mmpshim");
-
-    // 2. The shared libraries: ffmpeg, libvips (with glib), MagickWand.
-    let all: Vec<&str> = FFMPEG.iter().chain(OTHERS.iter()).copied().collect();
-    for flag in pkg_config(&["--libs"], &all) {
-        if let Some(dir) = flag.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={dir}");
-        } else if let Some(lib) = flag.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib={lib}");
-        }
+    let src = out.join("magick_consts.c");
+    std::fs::write(
+        &src,
+        r#"#include <stdio.h>
+#include <MagickWand/MagickWand.h>
+int main(void) {
+  printf("pub const MAP_RESOURCE: c_int = %d;\n", (int) MapResource);
+  printf("pub const MEMORY_RESOURCE: c_int = %d;\n", (int) MemoryResource);
+  printf("pub const UNDEFINED_FILTER: c_int = %d;\n", (int) UndefinedFilter);
+  printf("pub const SRGB_COLORSPACE: c_int = %d;\n", (int) sRGBColorspace);
+  return 0;
+}
+"#,
+    )
+    .unwrap();
+    let exe = out.join("magick_consts");
+    let mut cc = Command::new(std::env::var("HOST_CC").unwrap_or_else(|_| "cc".into()));
+    cc.arg(&src).arg("-o").arg(&exe);
+    for dir in &magick.include_paths {
+        cc.arg(format!("-I{}", dir.display()));
     }
+    for (k, v) in &magick.defines {
+        cc.arg(match v {
+            Some(v) => format!("-D{k}={v}"),
+            None => format!("-D{k}"),
+        });
+    }
+    let status = cc.status().expect("cannot run cc");
+    assert!(status.success(), "compiling magick_consts.c failed");
+    let consts = Command::new(&exe).output().expect("cannot run magick_consts");
+    assert!(consts.status.success());
+    std::fs::write(out.join("magick_consts.rs"), consts.stdout).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
 }

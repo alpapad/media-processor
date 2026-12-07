@@ -4,7 +4,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::null;
 
-use crate::json::Json;
+use serde_json::{json, Value};
 
 type VipsImage = c_void;
 
@@ -58,7 +58,7 @@ impl Drop for Image {
     }
 }
 
-fn describe(image: &Image) -> Json {
+fn describe(image: &Image) -> Value {
     let mut orientation: c_int = 1;
     let key = CString::new("orientation").unwrap();
     let has_orientation = unsafe { vips_image_get_int(image.0, key.as_ptr(), &mut orientation) } == 0;
@@ -70,17 +70,18 @@ fn describe(image: &Image) -> Json {
         None
     };
     unsafe { vips_error_clear() };
-    Json::obj()
-        .with("width", unsafe { vips_image_get_width(image.0) })
-        .with("height", unsafe { vips_image_get_height(image.0) })
-        .with("bands", unsafe { vips_image_get_bands(image.0) })
-        .with("has_alpha", unsafe { vips_image_hasalpha(image.0) } != 0)
-        .with("orientation", has_orientation.then_some(orientation))
-        .with("loader", loader)
+    json!({
+        "width": unsafe { vips_image_get_width(image.0) },
+        "height": unsafe { vips_image_get_height(image.0) },
+        "bands": unsafe { vips_image_get_bands(image.0) },
+        "has_alpha": unsafe { vips_image_hasalpha(image.0) } != 0,
+        "orientation": has_orientation.then_some(orientation),
+        "loader": loader,
+    })
 }
 
 /// Width, height, bands, alpha, EXIF orientation and loader. Reads only the header.
-pub fn header(path: &str) -> Result<Json, String> {
+pub fn header(path: &str) -> Result<Value, String> {
     let c_path = CString::new(path).map_err(|_| "path has a zero byte")?;
     let image = Image(unsafe { vips_image_new_from_file(c_path.as_ptr(), null::<c_char>()) });
     if image.0.is_null() {
@@ -91,7 +92,7 @@ pub fn header(path: &str) -> Result<Json, String> {
 
 /// core's createMaster + encode in one step: `vips thumbnail <in> <out>[<save>] <width> --height 10000000
 /// --size down [--import-profile srgb] --export-profile srgb`.
-pub fn thumbnail(input: &str, output: &str, width: i32, save_options: &str, import_srgb: bool) -> Result<Json, String> {
+pub fn thumbnail(input: &str, output: &str, width: i32, save_options: &str, import_srgb: bool) -> Result<Value, String> {
     let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
     let target = if save_options.is_empty() { output.to_owned() } else { format!("{output}[{save_options}]") };
     let c_output = CString::new(target).map_err(|_| "output has a zero byte")?;
@@ -120,6 +121,5 @@ pub fn thumbnail(input: &str, output: &str, width: i32, save_options: &str, impo
     if unsafe { vips_image_write_to_file(image.0, c_output.as_ptr(), null::<c_char>()) } != 0 {
         return Err(take_error());
     }
-    let size_bytes = std::fs::metadata(output).map(|m| m.len()).ok();
-    Ok(describe(&image).with("output", output).with("bytes", size_bytes))
+    Ok(describe(&image))
 }

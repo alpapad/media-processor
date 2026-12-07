@@ -1,72 +1,102 @@
 # media-processor (PoC)
 
-An HTTP server for the media work of the core backend. ffmpeg (libavformat/libavcodec/libavutil), libvips and
-ImageMagick 6 (MagickWand) are **linked** into one binary, and **each request runs in its own forked process**.
+An HTTP service for the media work of the core backend. **FFmpeg, libvips and ImageMagick 7 are linked into one
+static executable** (`static-pie`, musl). The image is `FROM scratch` with that one file: no shared libraries,
+no other programs.
 
-- **No crates.** Only the Rust standard library and the system C libraries. `build.rs` runs `pkg-config` and `cc`
-  itself. `src/shim.c` is the only C code: it reads the ffmpeg structs, so Rust never depends on their layout,
-  and it keeps the ffmpeg log in a buffer.
-- **Fork per request.** The server process has one thread and never starts a media library. It accepts a
-  connection and forks; the child starts the libraries it needs, does the work, writes the JSON response and
-  ends. A crash, an out-of-memory or a timeout ends only that child; the server answers 500 or 504.
-- **Clean output.** The result is JSON on the socket. The ffmpeg warnings are in `log`, never mixed with the
-  data (the bug of `FfmpegRunner.probeDimensionsAndRotation`).
+- **One process per job.** The server (axum/tokio) never starts a media library. For each request it runs its own
+  executable again as `job`, in a new process group with `RLIMIT_AS`, `RLIMIT_CPU` and no core files, sends the
+  request on stdin and reads one JSON object from stdout. A crash, an out-of-memory or a timeout ends only that job:
+  the server answers 500 or 504 and kills the whole process group.
+- **Clean output.** FFmpeg's warnings are in `log`, never mixed with the result (the bug of core's
+  `FfmpegRunner.probeDimensionsAndRotation`).
+- **No half-written files.** A job writes `.mmp-<pid>-<name>` and renames it when the op succeeds. The server
+  removes the temporary files of a killed job.
+- **One copy of each C library.** The Dockerfile builds x264, zimg, dav1d, FFmpeg 8.1.4, libffi, libexif,
+  libheif (HEIC with libde265, AVIF with the same dav1d), libvips 8.18.2 (no modules) and ImageMagick 7.1.2
+  (static, configuration built in, no OpenMP) into `/opt/static`, with Alpine `-static` packages for the rest.
+- **FFmpeg pipeline:** [ez-ffmpeg](https://github.com/YeautyYE/ez-ffmpeg) (pinned, used only in `src/ff.rs`) runs
+  FFmpeg's own pipeline: auto-rotate, audio framing, timestamps, faststart. The probe reads the structs with
+  `ffmpeg-sys-next` in one pass.
 
 ## Build and run
 
 ```shell
-docker build -t media-processor:poc .
-docker run -p 8086:8086 -e MMP_ROOT=/data -v "$PWD/data:/data" media-processor:poc
+docker build -t media-processor .
+docker run -p 8086:8086 -e MMP_ROOT=/data -v "$PWD/data:/data" media-processor
+tests/make-media.sh /tmp/media && tests/e2e.sh media-processor /tmp/media
 ```
-
-The image is Ubuntu 24.04, as the core backend: ffmpeg 6.1.1, libvips 8.15.1, ImageMagick 6.9.12.
 
 ## API
 
-`GET /health` → `{"ok":true,"pid":..}`
+`GET /health` → `{"ok":true,"pid":..,"busy":..,"max_workers":..}` · `GET /metrics` (Prometheus text)
 
-`POST /v1/process`: one input file, 1 to 16 operations in order.
+`POST /v1/process`: one input file and 1 to 16 ops, run in order. When an op fails, the next ops are skipped.
 
 ```json
 {
-  "input": "/data/photo.jpg",
+  "input": "/data/in/video.mov",
   "ops": [
     {"op": "probe"},
-    {"op": "vips_header"},
-    {"op": "thumbnail", "output": "/data/out/photo-1080.webp", "width": 1080, "save": "Q=80,strip", "import_srgb": false},
-    {"op": "magick_normalize", "output": "/data/out/photo.png", "cap": 4096, "jpeg_size": "2016x1512"}
+    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "crf": 23, "preset": "veryfast", "audio_stream": 1, "max_short_side": 1080},
+    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500}
   ]
 }
 ```
 
-| op | Library | What it does |
-|---|---|---|
-| `probe` | libavformat | Container (format, duration, bit rate) and every stream (codec, size, rotation, pixel format, colour transfer and primaries, frames, frame rate, sample rate, channels). `video` has the fields of core's `probeDimensionsAndRotation`. |
-| `vips_header` | libvips | Width, height, bands, alpha, EXIF orientation, loader. Reads the header only. |
-| `thumbnail` | libvips | core's `vips thumbnail`: shrink-on-load, auto-orient, never upscale, export profile sRGB (import sRGB optional), saved with the `save` options. |
-| `magick_normalize` | MagickWand | core's ImageMagick fallback: `-auto-orient -resize CxC> -colorspace sRGB -strip`, with the memory and map limits and the optional `jpeg:size` hint. |
+| op | Library | core method | Fields |
+|---|---|---|---|
+| `probe` | FFmpeg | `probeDimensionsAndRotation`, `probeVideo`, `decodableAudioCodecs` | — |
+| `decodes` | FFmpeg | `decodes` | `stream` (`0:a:0`) |
+| `transcode_mp4` | FFmpeg | `transcodeToMp4` | `output`, `crf` (23), `preset` (veryfast), `include_audio` (true), `audio_stream`, `max_short_side` |
+| `story_mp4` | FFmpeg | `transcodeStoryToMp4` | the same + `overlay` (PNG), `crop` (`left`,`top`,`width`,`height` as fractions) |
+| `remux_mp4` | FFmpeg | `remuxToMp4` | `output`, `audio_stream`, `reencode_audio`, `audio_channels` |
+| `video_thumbnail` | FFmpeg | `makeVideoThumbnailPng` | `output`, `cover_time_ms` |
+| `first_frame` | FFmpeg | `extractFirstFramePng` | `output` |
+| `animated_webp` | FFmpeg | `transcodeAnimatedToWebp` | `output`, `width`, `quality` (75) |
+| `image_webp` | FFmpeg | `transcodeImageToWebp` | `output` |
+| `vips_header` | libvips | `vipsheader` | — |
+| `thumbnail` | libvips | `vips thumbnail` | `output`, `width`, `save` (`Q=80,strip`), `import_srgb` |
+| `magick_normalize` | ImageMagick 7 | `MagickRunner` | `output`, `cap`, `jpeg_size` |
 
-Response: `ok`, `pid` of the worker, `elapsed_ms`, `versions` of the started libraries, `results` (one for each op,
-with `ok`, `ms` and `result` or `error`) and `log` (ffmpeg warnings and errors).
+The colour filter of `transcode_mp4` and `story_mp4` is chosen from the probe, as core's `buildVideoColorFilter`
+does (HLG/PQ: zscale + tonemap; any unknown tag: `colorspace=all=bt709:iall=bt709`; else `colorspace=bt709`).
 
-Status: 200 (see `ok` of each op), 400 (bad request or path), 500 (the worker crashed or ran out of memory),
-504 (timeout: the worker and its process group were killed).
+`probe` gives every stream (codec, profile, level, `decodable`, size, pixel format, colour tags, fps, sample rate,
+channels), `audio_streams`, and `video` (the first video stream). `video.rotation` is clockwise, as core's
+`readRotation`; `video.matrix_rotation` is the display-matrix angle, as core's `probeVideo`. `display_width` and
+`display_height` are after rotation.
+
+Response: `ok`, `pid` of the job, `elapsed_ms`, `versions` of the started libraries, `results` (one for each op:
+`ok`, `ms`, `result` or `error`; an op with an output adds `output`, `bytes` and, for FFmpeg outputs,
+`output_info`) and `log`.
+
+Status: 200 (see `ok` of each op), 400 (bad request or path), 500 (the job crashed), 503 (all workers busy:
+retry; `Retry-After: 1`), 504 (timeout: the job's process group was killed).
 
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `MMP_LISTEN` | `0.0.0.0:8086` | Address |
-| `MMP_MAX_WORKERS` | `4` | Workers at the same time; more connections wait |
-| `MMP_TIMEOUT_SECS` | `120` | Time of a request, then the worker is killed |
-| `MMP_WORKER_MEMORY_MB` | `2048` | Address space of a worker (`RLIMIT_AS`); 0 = no limit |
-| `MMP_WORKER_CPU_SECS` | `300` | CPU time of a worker (`RLIMIT_CPU`) |
+| `MMP_MAX_WORKERS` | `4` | Jobs at the same time. One more request gets 503 at once. |
+| `MMP_WORKER_THREADS` | `2` | CPUs of a job: FFmpeg's CPU count (also the filter graph), x264 threads, libvips concurrency |
+| `MMP_WORKER_MEMORY_MB` | `3072` | Address space of a job (`RLIMIT_AS`); 0 = no limit |
+| `MMP_MAX_TIMEOUT_SECS` | `1800` | Upper limit of a request. Each op has core's limit (transcode 20 min, remux 5 min, thumbnails 2 min); the request gets their sum. |
 | `MMP_ROOT` | none | When set, every input and output must be inside this folder |
-| `MMP_VIPS_CONCURRENCY` | `2` | libvips threads (a request can set `vips_concurrency`) |
 | `MMP_MAGICK_MEMORY_MB`, `MMP_MAGICK_MAP_MB` | `256`, `512` | ImageMagick resource limits |
-| `MMP_TEST_OPS` | `0` | `1` adds `test_crash`, `test_sleep` and `test_alloc`, to show the isolation |
+| `MMP_TEST_OPS` | `0` | `1` adds `test_crash`, `test_sleep` and `test_alloc` |
+
+Size a pod as `MMP_MAX_WORKERS × MMP_WORKER_MEMORY_MB` plus a small margin, and
+`terminationGracePeriodSeconds` as the longest job: on SIGTERM the server stops taking requests and waits for
+the running jobs.
+
+## Licence note
+
+x264 is GPL and is linked statically, so this binary is under the GPL when it is given to others. An internal
+service is not distribution.
 
 ## Not in the PoC
 
-Video transcoding (libavcodec/libavfilter), HEIC test files, the `vips stats` and `flatten` steps, metrics,
-keep-alive connections, aarch64 checks of the hand-written system call values.
+Input and output by presigned URLs (the paths are local now), the `vips stats` and `flatten` steps, aarch64.
+`spikes/ez-ffmpeg/RESULTS.md` has the first spike and its comparison with the ffmpeg CLI.

@@ -1,10 +1,11 @@
-//! ImageMagick 6 (MagickWand, linked): the fallback of core's MagickRunner for photos that libvips cannot read.
-//! `convert -limit memory .. -limit map .. [-define jpeg:size=..] <in> -auto-orient -resize CxC> -colorspace sRGB
-//! -strip <out>`. The enum values are the ImageMagick 6 values of Ubuntu 24.04.
+//! ImageMagick 7 (MagickWand, linked statically, configuration built in): the fallback of core's MagickRunner for
+//! photos that libvips cannot read. `convert -limit memory .. -limit map .. [-define jpeg:size=..] <in> -auto-orient
+//! -resize CxC> -colorspace sRGB -strip <out>`. The enum values are ImageMagick 7's (MagickCore/resource_.h,
+//! MagickCore/colorspace.h, MagickCore/resample.h); build.rs reads them from the headers.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 
-use crate::json::Json;
+use serde_json::{json, Value};
 
 type Wand = c_void;
 type MagickBool = c_uint;
@@ -18,7 +19,7 @@ extern "C" {
     fn MagickReadImage(wand: *mut Wand, path: *const c_char) -> MagickBool;
     fn MagickWriteImage(wand: *mut Wand, path: *const c_char) -> MagickBool;
     fn MagickAutoOrientImage(wand: *mut Wand) -> MagickBool;
-    fn MagickResizeImage(wand: *mut Wand, columns: usize, rows: usize, filter: c_int, blur: f64) -> MagickBool;
+    fn MagickResizeImage(wand: *mut Wand, columns: usize, rows: usize, filter: c_int) -> MagickBool;
     fn MagickTransformImageColorspace(wand: *mut Wand, colorspace: c_int) -> MagickBool;
     fn MagickStripImage(wand: *mut Wand) -> MagickBool;
     fn MagickGetImageWidth(wand: *mut Wand) -> usize;
@@ -29,10 +30,8 @@ extern "C" {
     fn GetMagickVersion(version: *mut usize) -> *const c_char;
 }
 
-const MAP_RESOURCE: c_int = 4;
-const MEMORY_RESOURCE: c_int = 5;
-const UNDEFINED_FILTER: c_int = 0;
-const SRGB_COLORSPACE: c_int = 13;
+// MAP_RESOURCE, MEMORY_RESOURCE, UNDEFINED_FILTER, SRGB_COLORSPACE: read from the headers by build.rs.
+include!(concat!(env!("OUT_DIR"), "/magick_consts.rs"));
 
 /// Starts ImageMagick in this (worker) process with core's resource limits.
 pub fn init(memory_limit: u64, map_limit: u64) -> String {
@@ -71,7 +70,7 @@ fn check(ok: MagickBool, wand: &WandGuard, what: &str) -> Result<(), String> {
 }
 
 /// Upright, at most `cap` x `cap` (never upscaled), sRGB, no metadata. The output format comes from its extension.
-pub fn normalize(input: &str, output: &str, cap: usize, jpeg_size_hint: Option<&str>) -> Result<Json, String> {
+pub fn normalize(input: &str, output: &str, cap: usize, jpeg_size_hint: Option<&str>) -> Result<Value, String> {
     let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
     let c_output = CString::new(output).map_err(|_| "output has a zero byte")?;
     let wand = WandGuard(unsafe { NewMagickWand() });
@@ -96,19 +95,18 @@ pub fn normalize(input: &str, output: &str, cap: usize, jpeg_size_hint: Option<&
         let scale = (cap as f64 / width as f64).min(cap as f64 / height as f64);
         let new_width = ((width as f64 * scale).round() as usize).max(1);
         let new_height = ((height as f64 * scale).round() as usize).max(1);
-        check(unsafe { MagickResizeImage(wand.0, new_width, new_height, UNDEFINED_FILTER, 1.0) }, &wand, "resize")?;
+        check(unsafe { MagickResizeImage(wand.0, new_width, new_height, UNDEFINED_FILTER) }, &wand, "resize")?;
     }
     check(unsafe { MagickTransformImageColorspace(wand.0, SRGB_COLORSPACE) }, &wand, "colorspace")?;
     check(unsafe { MagickStripImage(wand.0) }, &wand, "strip")?;
     check(unsafe { MagickWriteImage(wand.0, c_output.as_ptr()) }, &wand, "write")?;
 
     let (out_width, out_height) = unsafe { (MagickGetImageWidth(wand.0), MagickGetImageHeight(wand.0)) };
-    Ok(Json::obj()
-        .with("source_format", format)
-        .with("source_width", source_width as u64)
-        .with("source_height", source_height as u64)
-        .with("width", out_width as u64)
-        .with("height", out_height as u64)
-        .with("output", output)
-        .with("bytes", std::fs::metadata(output).map(|m| m.len()).ok()))
+    Ok(json!({
+        "source_format": format,
+        "source_width": source_width as u64,
+        "source_height": source_height as u64,
+        "width": out_width as u64,
+        "height": out_height as u64,
+    }))
 }
