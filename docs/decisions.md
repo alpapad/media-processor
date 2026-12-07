@@ -77,7 +77,7 @@ each op.
 | **Not pinned:** x264 (`stable` branch) and the Alpine `-static` packages. | Two builds at different times can have different versions. | inferred | Pin x264 to a commit; use a dated Alpine image digest. |
 | **Not done:** presigned URLs, core's `vips stats` and `flatten` steps, aarch64. | | | |
 | **Not verified:** AVIF still images through libheif and dav1d (only `.avifs` sequences were in the samples, and they fail in libvips). | | not verified | |
-| **Throughput** is not measured yet. | | | Run `tests/throughput.py` on a quiet machine. |
+| **Throughput** was measured on a workstation, not on the production nodes. | | | Run `tests/throughput.py` on a production node type. |
 
 ## Open questions
 

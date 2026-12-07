@@ -172,7 +172,27 @@ not have (JPEG 2000, some BMP, AVIF sequences: 46 for each image op), and remux 
 
 ## Throughput
 
-Not measured yet. `tests/throughput.py` needs a quiet machine. Until then, an estimate **inferred** from the CPU
-time above (not measured): a 1080p `transcode_mp4` capped at 1080 costs about 1.75 CPU seconds for each second of
-video (profile 5 adds about 6.7), so one fully used CPU core converts about 34 minutes of 1080p video in an hour, and about 12 minutes of 4K
-video. Memory, I/O and the pipeline stages that wait for each other make the real number lower.
+2026-12-08, 8dcf506, `tests/throughput.py`. The test started when the 1-minute load was 0.6. Machine: 16 logical
+CPUs. 40 videos chosen over the sizes from 49 candidates (720p to 4K, 5 to 120 s, decodable, no profile 5): 29 up
+to 1080p, 11 above; 14.5 min of video, 1.55 GB. Each job: `transcode_mp4`, short side capped at 1080 (core's upload
+path), with audio.
+
+| Workers × threads | Wall time | Jobs / hour | Video min / hour | CPU use of 16 cores | CPU s for each video s | Peak RSS of the service |
+|---|---|---|---|---|---|---|
+| 1 × 2 | 391 s | 350 | 132 | 34 % | 1.98 | 846 MB |
+| 2 × 2 | 275 s | 497 | 187 | 66 % | 2.66 | 1,458 MB |
+| 4 × 2 | 236 s | 580 | 218 | 96 % | 3.27 | 2,594 MB |
+| 8 × 2 | 207 s | 661 | 248 | 100 % | 3.43 | 5,154 MB |
+| 16 × 1 | 207 s | 661 | 248 | 96 % | 3.23 | 6,676 MB |
+
+- 38 of 40 jobs succeeded at each level. The 2 failures are inputs: an init segment with no frames, and a WebM
+  whose frame size changes (FFmpeg rejects the decode).
+- 4 workers × 2 threads already use 96 % of 16 cores. More workers add about 14 %, and they use twice the memory.
+  So for each pod: about 1 worker for each 4 cores, at 2 threads.
+- On this mix, 16 cores convert about 250 minutes of video in an hour: about 15 video minutes for each core and
+  hour. Short 720p files are much cheaper than this, 4K files much more expensive (see the CPU table of the memory
+  test).
+- Limit of the test: with only 40 jobs, the longest job (97 s of 4K VP9) decides the end of the run at 8 and 16
+  workers. The numbers at 8 and 16 workers are therefore lower limits.
+- Wall times are approximate: other work on the workstation can have run at the same time (the load at the end was
+  34, most of it from this test).
