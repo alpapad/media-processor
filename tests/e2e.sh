@@ -3,8 +3,8 @@
 #
 #   tests/e2e.sh <image> <folder with the test media>
 #
-# The test media folder needs: bad1.mp4 rot90.mov hlg.mp4 two_audio.mp4 old.wmv old.avi base.mp4 overlay.png
-# anim.gif orient6.jpg alpha.png cmyk.jpg photo.heic (see tests/make-media.sh).
+# Make the test media with tests/make-media.sh (it needs the mmp-cstack image, which this test also uses for
+# ffprobe: docker build --target cstack -t mmp-cstack .).
 set -uo pipefail
 
 IMAGE=${1:?image}
@@ -61,9 +61,9 @@ check "video thumbnail past the end" 200 '{"input":"/data/in/base.mp4","ops":[{"
 check "first frame" 200 '{"input":"/data/in/base.mp4","ops":[{"op":"first_frame","output":"/data/out/first.png"}]}' \
   "$r[0]['result']['output_info']['width']==1280"
 check "animated gif -> webp" 200 '{"input":"/data/in/anim.gif","ops":[{"op":"animated_webp","output":"/data/out/anim.webp","width":160,"quality":75}]}' \
-  "$r[0]['result']['bytes']>1000"
-check "decodes: damaged aac" 200 '{"input":"/data/in/bad1.mp4","ops":[{"op":"decodes","stream":"0:a:0"}]}' \
-  "'decodes' in $r[0]['result']"
+  "open('$OUT/anim.webp','rb').read().count(b'ANMF')==20"
+check "decodes: corrupted audio is false" 200 '{"input":"/data/in/noisy.mp4","ops":[{"op":"decodes","stream":"0:a:0"},{"op":"decodes","stream":"0:v:0"}]}' \
+  "$r[0]['result']['decodes'] is False and $r[1]['result']['decodes'] is True"
 check "vips: header + thumbnail of EXIF-6 jpeg" 200 '{"input":"/data/in/orient6.jpg","ops":[{"op":"vips_header"},{"op":"thumbnail","output":"/data/out/o6.webp","width":600,"save":"Q=80,strip"}]}' \
   "$r[0]['result']['orientation']==6 and $r[1]['result']['width']==600 and $r[1]['result']['height']==800"
 check "vips: heic (libheif + libde265)" 200 '{"input":"/data/in/photo.heic","ops":[{"op":"vips_header"},{"op":"thumbnail","output":"/data/out/heic.jpg","width":512,"save":"Q=85"}]}' \
@@ -76,6 +76,9 @@ check "magick: heic" 200 '{"input":"/data/in/photo.heic","ops":[{"op":"magick_no
   "$r[0]['result']['width']==1024 and d['versions']['imagemagick'].startswith('ImageMagick 7')"
 check "image webp (ffmpeg)" 200 '{"input":"/data/in/alpha.png","ops":[{"op":"image_webp","output":"/data/out/ff.webp"}]}' \
   "$r[0]['result']['bytes']>0"
+check "outputs carry no metadata" 200 '{"input":"/data/in/meta.mov","ops":[{"op":"transcode_mp4","output":"/data/out/m_t.mp4","audio_stream":1},{"op":"remux_mp4","output":"/data/out/m_r.mp4","audio_stream":1},{"op":"story_mp4","output":"/data/out/m_s.mp4","audio_stream":1}]}' "d['ok']"
+tags=$(docker run --rm -v "$OUT":/o mmp-cstack sh -c 'for f in m_t m_r m_s; do /opt/static/bin/ffprobe -v error -show_entries format_tags:stream_tags -show_chapters -of compact /o/$f.mp4; done' | grep -ciE 'location|secret|SecretCam|chapter|=gre')
+if [ "$tags" = 0 ]; then PASS=$((PASS + 1)); echo "PASS  no location, title, chapter or tag"; else FAIL=$((FAIL + 1)); echo "FAIL  $tags metadata lines survived"; fi
 check "failed op skips the rest" 200 '{"input":"/data/in/base.mp4","ops":[{"op":"thumbnail","output":"/data/out/x.jpg","width":100},{"op":"probe"}]}' \
   "d['ok'] is False and $r[1].get('skipped') is True"
 check "400: outside the root" 400 '{"input":"/mmp","ops":[{"op":"probe"}]}' "'outside MMP_ROOT' in d['error']"
@@ -96,6 +99,12 @@ wait
 for i in 1 2 3; do curl -s -o "$OUT/par$i.json" -w '%{http_code}\n' -H 'content-type: application/json' \
   -d "{\"input\":\"/data/in/base.mp4\",\"ops\":[{\"op\":\"transcode_mp4\",\"output\":\"/data/out/par$i.mp4\"}]}" "$URL/v1/process" & done | sort | uniq -c
 wait
+
+# the caller gives up after 0.5 s: the job still ends, renames its output, frees its slot
+curl -s --max-time 0.5 -o /dev/null -H 'content-type: application/json' \
+  -d '{"input":"/data/in/long1080.mp4","ops":[{"op":"transcode_mp4","output":"/data/out/gone.mp4"}]}' "$URL/v1/process"
+for _ in $(seq 60); do [ "$(curl -s "$URL/health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["busy"])')" = 0 ] && break; sleep 0.5; done
+if [ -s "$OUT/gone.mp4" ]; then PASS=$((PASS + 1)); echo "PASS  caller gone: the job still finished"; else FAIL=$((FAIL + 1)); echo "FAIL  caller gone: no output"; fi
 
 leftover=$(find "$OUT" -name '.mmp-*' | wc -l)
 if [ "$leftover" = 0 ]; then PASS=$((PASS + 1)); echo "PASS  no temporary outputs left"; else FAIL=$((FAIL + 1)); echo "FAIL  $leftover temporary outputs left"; fi

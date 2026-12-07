@@ -11,7 +11,10 @@ no other programs.
 - **Clean output.** FFmpeg's warnings are in `log`, never mixed with the result (the bug of core's
   `FfmpegRunner.probeDimensionsAndRotation`).
 - **No half-written files.** A job writes `.mmp-<pid>-<name>` and renames it when the op succeeds. The server
-  removes the temporary files of a killed job.
+  removes the temporary files of a killed job. When the caller goes away (its own timeout), the job still runs to
+  its end in its own task, so it is not killed half-way.
+- **No metadata in outputs.** As core's `-map_metadata -1 -map_chapters -1`: no location, title, chapters or
+  stream tags (tested).
 - **One copy of each C library.** The Dockerfile builds x264, zimg, dav1d, FFmpeg 8.1.4, libffi, libexif,
   libheif (HEIC with libde265, AVIF with the same dav1d), libvips 8.18.2 (no modules) and ImageMagick 7.1.2
   (static, configuration built in, no OpenMP) into `/opt/static`, with Alpine `-static` packages for the rest.
@@ -24,6 +27,9 @@ no other programs.
 ```shell
 docker build -t media-processor .
 docker run -p 8086:8086 -e MMP_ROOT=/data -v "$PWD/data:/data" media-processor
+
+# tests: the cstack image gives the FFmpeg/ffprobe that make the test media and check the outputs
+docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media && tests/e2e.sh media-processor /tmp/media
 ```
 
@@ -96,7 +102,14 @@ the running jobs.
 x264 is GPL and is linked statically, so this binary is under the GPL when it is given to others. An internal
 service is not distribution.
 
-## Not in the PoC
+## Not in the PoC, or not verified
 
-Input and output by presigned URLs (the paths are local now), the `vips stats` and `flatten` steps, aarch64.
+- Input and output by presigned URLs (the paths are local now), the `vips stats` and `flatten` steps, aarch64.
+- `magick_normalize` gives ImageMagick the raw path. core's `MagickRunner` reads the magic bytes and sets the
+  coder first (for example `heic:` for HEIC with a generic `ftyp` brand). Not ported yet.
+- AVIF: libheif has the dav1d decoder, but no AVIF file was tested.
+- Threads differ from core: core passes `-threads N` before `-i`, which sets the decoder threads only, so core's
+  x264 uses all CPUs of the host. Here FFmpeg's CPU count is `MMP_WORKER_THREADS` for every stage, x264 included.
+- The output files are visually equal to the ffmpeg CLI's, not byte-identical (PSNR 42.9 dB, size -3 %; see the
+  spike).
 `spikes/ez-ffmpeg/RESULTS.md` has the first spike and its comparison with the ffmpeg CLI.

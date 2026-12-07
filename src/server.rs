@@ -150,9 +150,16 @@ async fn process(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
         r.headers_mut().insert(header::RETRY_AFTER, "1".parse().unwrap());
         return r;
     };
-    let response = run_job(&st, &request).await;
-    drop(permit);
-    response
+    // The job runs in its own task: when the caller goes away (its HTTP timeout), axum drops this handler, but the
+    // job still ends normally, renames its outputs and frees its slot. Nothing half-written stays behind.
+    let job = tokio::spawn(async move {
+        let response = run_job(&st, &request).await;
+        drop(permit);
+        response
+    });
+    job.await.unwrap_or_else(|e| {
+        reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": format!("job task: {e}") }))
+    })
 }
 
 async fn read_limited<R: AsyncRead + Unpin>(mut r: R, max: usize) -> Vec<u8> {
