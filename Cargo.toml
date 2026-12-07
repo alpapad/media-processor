@@ -2,7 +2,7 @@
 name = "media-processor"
 version = "0.2.0"
 edition = "2021"
-description = "HTTP media service: FFmpeg, libvips and ImageMagick linked into one static binary; one process per job."
+description = "HTTP media service: FFmpeg, libvips and ImageMagick linked into one static binary; a pool of worker processes."
 publish = false
 
 [dependencies]

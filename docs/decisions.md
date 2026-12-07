@@ -1,0 +1,87 @@
+# Decisions, assumptions and known gaps
+
+Each claim about core or about the service has a tag:
+
+- **measured**: a test in this repo showed it (see [results.md](results.md));
+- **inferred**: read from the code or from core's command line, not tested;
+- **not verified**: an assumption.
+
+## Assumptions
+
+| Assumption | Tag |
+|---|---|
+| The callers and the service share a file system (a volume): requests carry local paths. Presigned URLs are not done. | not verified (production layout) |
+| The service runs on the internal network only. There is no authentication; `MMP_ROOT` limits the paths. | not verified |
+| Production runs on Kubernetes, x86_64, with no GPU. So no Vulkan, no libplacebo, no hardware encoders. | from the user |
+| Production uploads are mostly phone videos: H.264 or HEVC, 1080p or 4K, some HDR (HLG, Dolby Vision 8.4), 10–60 s. | not verified |
+| The ops and their filter strings are core's: they are ported from the commands of `FfmpegRunner`, `VipsRunner` and `MagickRunner`. | inferred (ported command; unit tests compare the strings) |
+| The outputs are equal to the `ffmpeg` CLI's outputs for the same command, to the eye. | measured in the spike: PSNR 42.9 dB, size −3 %, not byte-identical (`spikes/ez-ffmpeg/RESULTS.md`) |
+| core sets only the decoder threads: it passes `-threads N` before `-i`, so its x264 uses all CPUs of the host. | inferred (core's command) |
+
+## Design decisions
+
+- **Libraries, not programs.** One static executable, `FROM scratch`. No shell or program in the image; the library
+  versions are fixed at build time.
+- **One copy of each C library.** The Dockerfile builds all C libraries into one prefix, so FFmpeg, libvips and
+  ImageMagick share one zlib, one libwebp, one dav1d (no duplicate symbols).
+- **A pool of long-lived workers** (c626c1d). The first version (d04b1a7) ran a new process for each request. A pool
+  starts the libraries once for each worker; recycling (job count, RSS) limits the effect of a leak. A worker is
+  a separate process, so a crash or an out-of-memory ends only that worker.
+- **No queue.** The server answers 503 when all workers are busy. The queue is the caller's (or the load
+  balancer's): a request never waits in a pod that may be stopped.
+- **The libvips operation cache is off.** A worker keeps no images between jobs, and never answers with an older
+  file at the same path.
+- **ez-ffmpeg for the FFmpeg pipeline, pinned to 0.20.0.** It runs FFmpeg's own `ffmpeg` pipeline code (auto-rotate,
+  audio framing, timestamps, faststart), so the behaviour is the CLI's. It is 0.x with breaking minor releases, so
+  it is pinned, and only `src/ff.rs` and `src/dovi.rs` use it.
+- **Dolby Vision profile 5 on the CPU, in the service** (8dcf506). The options were: drop profile 5; Vulkan
+  (`vf_libplacebo`, needs a GPU); jellyfin-ffmpeg's `tonemapx` filter (a CPU path, but patches to FFmpeg, so a
+  fork of FFmpeg to maintain); or a port of libplacebo's math as a frame filter. The port is in two small files and
+  the build keeps upstream FFmpeg. Upstream FFmpeg has no CPU path up to 2026-12-07, and its new swscale path
+  rejects the IPT colour space.
+- **Temporary output names** (`.mmp-<pid>-<name>`, then rename). A failed or killed op leaves no file under the
+  real name.
+
+## Differences from core
+
+All on purpose. Found with `tests/verify.py` (2026-12-08, 15ea7bb, except where the text says otherwise).
+
+| Difference | Why | Tag |
+|---|---|---|
+| **Square pixels.** Every video output and every picture has square pixels. The pixel aspect ratio comes from the probe (stream, else codec). | FFmpeg's frames do not carry a ratio that is only in the container. Before this fix, a 4:3 source with 3:4 pixels became 16:9. core keeps non-square pixels, and its thumbnails ignore them. | measured |
+| **Scale before colour.** The short-side cap (transcode) and the canvas scale (story) run before the colour filter. | core's order fails with "Invalid odd size" on odd sizes (an odd source, or a story crop), and converts the colour of an 8K source at 8K. A 4K HLG transcode now takes 35 s instead of 78 s, peak RSS 596 MB instead of 966 MB. | measured |
+| **HDR pictures.** `video_thumbnail` and `first_frame` use the HDR tonemap of the video ops. | core's pictures of HDR video have pale, wrong colours. | measured (contact sheets) |
+| **No empty outputs.** transcode, story and remux fail when the output has no video stream. | Before, remux of an init segment gave `ok` and an empty MP4. | measured |
+| **Decoder threads** are `MMP_WORKER_THREADS`, not FFmpeg's "auto" (cores + 1). | A predictable CPU use for each job. | measured (thread count) |
+| **x264 threads** are `MMP_WORKER_THREADS`. core's x264 uses all CPUs of the host. | The same. | inferred for core |
+| **Dolby Vision profile 5** is converted (8dcf506). core gives purple and green colours. | | measured |
+| **Logs** are in `log`, never in the result. | core's `probeDimensionsAndRotation` parses stdout, which can contain warnings. | inferred for core |
+
+The same as core (tested): no metadata in the outputs (no GPS, title, chapter or stream tags; core's
+`-map_metadata -1 -map_chapters -1`); `decodes` is false for a stream with corrupted audio; core's time limits for
+each op.
+
+## Known gaps
+
+| Gap | Effect | Tag | Possible fix |
+|---|---|---|---|
+| **CPU budget is too small for long jobs.** `RLIMIT_CPU` = time limit × `MMP_WORKER_THREADS` + 30 s, but one job uses about 4.3 cores at 2 threads. | A long 4K transcode can stop with SIGXCPU (500) after about 9.5 min, before its 20 min time limit. | inferred (code + measured cores); not tested | Multiply by the number of stages (for example × 3 × threads), or only use the wall-time limit. |
+| **8K at full size needs more than 3 GB.** | `transcode_mp4` with no cap and `first_frame` of 8K HDR fail with "Memory allocation error" (a clean error, HTTP 200). `video_thumbnail` of 8K works at 2.9 GB, close to the limit. Before 15ea7bb, x264 could also crash (SIGSEGV, HTTP 500). | measured | Scale before the tonemap for pictures; cap the size of full-size outputs; or a larger `MMP_WORKER_MEMORY_MB` for fewer workers. |
+| **Profile 5 is slow.** About 110 ms of CPU for each 1080p frame. | A 1080p profile 5 video longer than about 4 min does not finish inside the 20 min transcode limit (inferred). | measured cost; inferred limit | A 3D lookup table for each scene (the RPU changes rarely). |
+| **Profile 5 edge cases.** No configuration record, not `yuv420p10le`, RPU with no display-management metadata. | Wrong colours, with a warning (see [architecture.md](architecture.md#dolby-vision-profile-5)). | inferred | |
+| **`magick_normalize` gives ImageMagick the raw path.** core's `MagickRunner` reads the magic bytes and sets the coder first (for example `heic:` for HEIC with a generic `ftyp` brand). | Some HEIC files that core reads can fail here. | inferred | Port core's magic-byte check. |
+| **Image formats not in the build:** JPEG XL, JPEG 2000, AVIF sequences (`.avifs`) in libvips, some BMP variants. | `vips_header` and `thumbnail` fail for them. | measured | Add the loaders if core needs them (not verified what core's hosts have). |
+| **Animated WebP as input** for FFmpeg ops. | FFmpeg cannot decode it (core has the same limit). | measured | |
+| **Shutdown** does not wait for a job whose caller already went away. | That job can stop at shutdown; its temporary output stays as `.mmp-*`. | inferred; not tested | Track the job tasks and wait for them. |
+| **Not pinned:** x264 (`stable` branch) and the Alpine `-static` packages. | Two builds at different times can have different versions. | inferred | Pin x264 to a commit; use a dated Alpine image digest. |
+| **Not done:** presigned URLs, core's `vips stats` and `flatten` steps, aarch64. | | | |
+| **Not verified:** AVIF still images through libheif and dav1d (only `.avifs` sequences were in the samples, and they fail in libvips). | | not verified | |
+| **Throughput** is not measured yet. | | | Run `tests/throughput.py` on a quiet machine. |
+
+## Open questions
+
+- core's story graph crops to an odd size on 4:2:2 and 4:4:4 sources and then fails. This service fixes it (scale
+  before colour). Fix it in the core backend too? (No answer yet.)
+- How many workers and how much memory for each pod? This depends on the throughput test and on the production
+  video sizes.
+- Must the service handle 8K sources at full size? If not, cap the size of full-size outputs.

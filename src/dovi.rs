@@ -17,6 +17,9 @@
 //!
 //! Not done: the enhancement layer (profile 5 has none) and the NLQ composition; chroma is upsampled by nearest
 //! sample. Only for profile 5: the other profiles have a base layer that is correct without the RPU.
+//!
+//! Origin and licence: the math is a port of libplacebo (https://code.videolan.org/videolan/libplacebo),
+//! Copyright (C) the libplacebo authors, LGPL 2.1 or later.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
