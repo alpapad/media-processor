@@ -25,6 +25,7 @@ fn rational(r: sys::AVRational) -> Option<f64> {
 /// ez-ffmpeg always sets to auto (there is no `-filter_threads` in ez-ffmpeg).
 pub fn set_cpu_count(n: u32) {
     THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    crate::dovi::set_threads(n);
     unsafe { sys::av_cpu_force_count(n as i32) };
 }
 
@@ -35,6 +36,25 @@ static THREADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 fn open(path: &str) -> Input {
     let n = THREADS.load(std::sync::atomic::Ordering::Relaxed).to_string();
     Input::from(path).set_video_codec_opt("threads", n)
+}
+
+/// Dolby Vision profile 5: no backward compatible base layer, so the frames need the RPU (src/dovi.rs).
+fn dovi_p5(probe: &Value) -> bool {
+    probe["video"]["dolby_vision"]["profile"].as_i64() == Some(5)
+}
+
+/// `open` with, for Dolby Vision profile 5, the frame filter that turns the frames into HDR10.
+fn open_video(path: &str, probe: &Value) -> Input {
+    let input = open(path);
+    if !dovi_p5(probe) {
+        return input;
+    }
+    let mut pipeline: ez_ffmpeg::filter::frame_pipeline_builder::FramePipelineBuilder =
+        sys::AVMediaType::AVMEDIA_TYPE_VIDEO.into();
+    if let Some(index) = probe["video"]["index"].as_u64() {
+        pipeline = pipeline.set_stream_index(index as usize);
+    }
+    input.add_frame_pipeline(pipeline.filter("dolby-vision-p5", Box::new(crate::dovi::DoviP5::new())))
 }
 
 pub fn version() -> String {
@@ -107,6 +127,12 @@ unsafe fn stream(st: &sys::AVStream) -> Value {
         // Pixel aspect ratio (stream, else codec), "num:den"; None when unknown.
         let sar = if st.sample_aspect_ratio.num > 0 { st.sample_aspect_ratio } else { p.sample_aspect_ratio };
         m.insert("sar".into(), json!((sar.num > 0 && sar.den > 0).then(|| format!("{}:{}", sar.num, sar.den))));
+        if let Some((profile, level, compat, el)) = crate::dovi::stream_config(p) {
+            m.insert(
+                "dolby_vision".into(),
+                json!({ "profile": profile, "level": level, "bl_compatibility_id": compat, "el_present": el }),
+            );
+        }
         m.insert("matrix_rotation".into(), json!(matrix_rotation));
         m.insert("pix_fmt".into(), json!(text(sys::av_get_pix_fmt_name(pix))));
         m.insert("color_range".into(), json!(text(sys::av_color_range_name(p.color_range))));
@@ -203,7 +229,8 @@ fn square_pixels(probe: &Value, even: bool) -> String {
 /// The colour filter for a picture (PNG) of the video: the HDR tonemap of the video ops, else nothing
 /// (swscale converts SDR to RGB with the frame's own tags). Not in core: core's thumbnails of HDR video are pale.
 fn picture_color(probe: &Value) -> Option<&'static str> {
-    matches!(probe["video"]["color_transfer"].as_str(), Some("arib-std-b67" | "smpte2084")).then_some(HDR_TONEMAP)
+    (dovi_p5(probe) || matches!(probe["video"]["color_transfer"].as_str(), Some("arib-std-b67" | "smpte2084")))
+        .then_some(HDR_TONEMAP)
 }
 
 /// core's shortEdgeCapFilter.
@@ -296,6 +323,10 @@ fn video_tags(probe: &Value) -> (String, String, String, Option<(i64, i64)>) {
     let v = &probe["video"];
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let display = v["display_width"].as_i64().zip(v["display_height"].as_i64());
+    if dovi_p5(probe) {
+        // The frame filter makes them BT.2020 PQ before the filter graph.
+        return ("bt2020nc".into(), "bt2020".into(), "smpte2084".into(), display);
+    }
     (s("color_space"), s("color_primaries"), s("color_transfer"), display)
 }
 
@@ -322,9 +353,9 @@ pub fn transcode_mp4(input: &str, out: &str, e: &Encode) -> Result<Value, String
     if let (true, Some(a)) = (e.include_audio, e.audio_stream) {
         o = o.add_stream_map(StreamMap::new(format!("0:{a}")).codec("aac"));
     }
-    run(FfmpegContext::builder().input(open(input)).output(o).build())?;
+    run(FfmpegContext::builder().input(open_video(input, &probe)).output(o).build())?;
     has_video(out)?;
-    Ok(json!({ "filter": vf }))
+    Ok(json!({ "filter": vf, "dolby_vision_p5": dovi_p5(&probe) }))
 }
 
 pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &str, e: &Encode) -> Result<Value, String> {
@@ -333,7 +364,7 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
     let color = color_filter(&space, &primaries, &transfer);
     let frame = story_canvas(display, e.max_short_side);
     let graph = story_graph(&square_pixels(&probe, false), color, &frame, crop, overlay.is_some());
-    let mut b = FfmpegContext::builder().input(open(input));
+    let mut b = FfmpegContext::builder().input(open_video(input, &probe));
     if let Some(png) = overlay {
         b = b.input(Input::from(png));
     }
@@ -365,13 +396,14 @@ pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, cha
     Ok(json!({}))
 }
 
-/// `vf`: square pixels and the HDR tonemap (see picture_filter), then core's `scale=320:-1` when `scale`.
-fn cut_frame(input: &str, out: &str, vf: &str, seek_us: Option<i64>, scale: bool, one_frame: bool) -> Result<bool, String> {
-    let mut i = open(input);
+/// Square pixels and the HDR tonemap (picture_filter), then core's `scale=320:-1` when `scale`.
+fn cut_frame(input: &str, probe: &Value, out: &str, seek_us: Option<i64>, scale: bool, one_frame: bool) -> Result<bool, String> {
+    let vf = picture_filter(probe);
+    let mut i = open_video(input, probe);
     if let Some(us) = seek_us {
         i = i.set_start_time_us(us);
     }
-    let vf = if scale { format!("{vf},scale=320:-1") } else { vf.to_string() };
+    let vf = if scale { format!("{vf},scale=320:-1") } else { vf };
     let mut o = Output::from(out).add_stream_map("0:v:0").set_format_opt("update", "1").set_video_filter(vf);
     if one_frame {
         o = o.set_max_video_frames(1);
@@ -392,21 +424,20 @@ fn picture_filter(probe: &Value) -> String {
 
 pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Result<Value, String> {
     let probe = probe(input)?;
-    let vf = picture_filter(&probe);
     if let Some(ms) = cover_time_ms.filter(|ms| *ms > 0) {
-        match cut_frame(input, out, &vf, Some(ms as i64 * 1000), true, true) {
+        match cut_frame(input, &probe, out, Some(ms as i64 * 1000), true, true) {
             Ok(true) => return Ok(json!({ "frame": "cover" })),
             Ok(false) => {
                 // core: -sseof -1 with -update 1, so the last frame of the last second stays.
                 let last_second = probe["duration_seconds"].as_f64().map(|d| ((d - 1.0).max(0.0) * 1e6) as i64);
-                if cut_frame(input, out, &vf, last_second, true, false).unwrap_or(false) {
+                if cut_frame(input, &probe, out, last_second, true, false).unwrap_or(false) {
                     return Ok(json!({ "frame": "last" }));
                 }
             }
             Err(e) => log::warn!(target: "mmp", "cover frame failed, using the first frame: {e}"),
         }
     }
-    if cut_frame(input, out, &vf, None, true, true)? {
+    if cut_frame(input, &probe, out, None, true, true)? {
         Ok(json!({ "frame": "first" }))
     } else {
         Err("ffmpeg produced an empty thumbnail".into())
@@ -414,8 +445,7 @@ pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Re
 }
 
 pub fn first_frame(input: &str, out: &str) -> Result<Value, String> {
-    let vf = picture_filter(&probe(input)?);
-    if cut_frame(input, out, &vf, None, false, true)? {
+    if cut_frame(input, &probe(input)?, out, None, false, true)? {
         Ok(json!({}))
     } else {
         Err("ffmpeg produced an empty frame".into())

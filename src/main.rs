@@ -7,6 +7,7 @@
 //!   media-processor version   library versions
 
 mod config;
+mod dovi;
 mod ff;
 mod job;
 mod logcap;

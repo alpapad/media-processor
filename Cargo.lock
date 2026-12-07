@@ -452,7 +452,9 @@ name = "media-processor"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "cc",
  "ez-ffmpeg",
+ "ffmpeg-next",
  "ffmpeg-sys-next",
  "libc",
  "log",

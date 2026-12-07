@@ -50,5 +50,14 @@ int main(void) {
     let consts = Command::new(&exe).output().expect("cannot run magick_consts");
     assert!(consts.status.success());
     std::fs::write(out.join("magick_consts.rs"), consts.stdout).unwrap();
+    // src/dovi_shim.c reads FFmpeg's Dolby Vision structs with FFmpeg's own headers (no Rust bindings for them).
+    // ffmpeg-sys-next links libavutil; here only its include path is needed.
+    let avutil = pkg_config::Config::new()
+        .statik(true)
+        .cargo_metadata(false)
+        .probe("libavutil")
+        .expect("pkg-config: libavutil");
+    cc::Build::new().file("src/dovi_shim.c").includes(&avutil.include_paths).warnings(true).compile("mmp_dovi");
+    println!("cargo:rerun-if-changed=src/dovi_shim.c");
     println!("cargo:rerun-if-changed=build.rs");
 }
