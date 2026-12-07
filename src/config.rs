@@ -16,6 +16,10 @@ pub struct Config {
     pub worker_threads: u32,
     /// When set, every input and output must be inside this folder.
     pub root: Option<PathBuf>,
+    /// A worker is replaced after this many jobs (0 = never).
+    pub worker_max_jobs: u64,
+    /// A worker is replaced when its RSS after a job is above this (0 = never).
+    pub worker_max_rss_mb: u64,
     pub magick_memory_mb: u64,
     pub magick_map_mb: u64,
     /// Adds test_crash, test_sleep and test_alloc, to show the isolation.
@@ -44,6 +48,8 @@ impl Config {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(|v| std::fs::canonicalize(&v).unwrap_or_else(|e| panic!("MMP_ROOT {v}: {e}"))),
+            worker_max_jobs: var("MMP_WORKER_MAX_JOBS", 500u64),
+            worker_max_rss_mb: var("MMP_WORKER_MAX_RSS_MB", 1024u64),
             magick_memory_mb: var("MMP_MAGICK_MEMORY_MB", 256u64),
             magick_map_mb: var("MMP_MAGICK_MAP_MB", 512u64),
             test_ops: var("MMP_TEST_OPS", 0u8) == 1,

@@ -21,7 +21,7 @@ cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; rm -rf "$OUT"; }
 trap cleanup EXIT
 
 docker run -d --name "$NAME" -p 127.0.0.1:$PORT:8086 \
-  -e MMP_ROOT=/data -e MMP_TEST_OPS=1 -e MMP_MAX_WORKERS=3 -e MMP_WORKER_MEMORY_MB=1024 -e MMP_MAX_TIMEOUT_SECS=20 \
+  -e MMP_ROOT=/data -e MMP_TEST_OPS=1 -e MMP_MAX_WORKERS=3 -e MMP_WORKER_MEMORY_MB=1024 -e MMP_MAX_TIMEOUT_SECS=20 -e MMP_WORKER_MAX_JOBS=8 \
   -v "$MEDIA":/data/in:ro -v "$OUT":/data/out "$IMAGE" >/dev/null || exit 1
 for _ in $(seq 50); do curl -fs "$URL/health" >/dev/null && break; sleep 0.2; done
 
@@ -37,6 +37,10 @@ check() {
   fi
 }
 r='d["results"]'
+
+pid_of() { curl -s -H 'content-type: application/json' -d '{"input":"/data/in/alpha.png","ops":[{"op":"vips_header"}]}' "$URL/v1/process" | python3 -c 'import json,sys; print(json.load(sys.stdin)["worker"]["pid"])'; }
+p1=$(pid_of); p2=$(pid_of)
+if [ -n "$p1" ] && [ "$p1" = "$p2" ]; then PASS=$((PASS + 1)); echo "PASS  the same worker runs two jobs (pid $p1)"; else FAIL=$((FAIL + 1)); echo "FAIL  worker not re-used ($p1, $p2)"; fi
 
 check "probe: damaged audio (core bug)" 200 '{"input":"/data/in/bad1.mp4","ops":[{"op":"probe"}]}' \
   "$r[0]['result']['video']['width']==640 and $r[0]['result']['duration_seconds']==4.0 and any('decode_pce' in l for l in d['log'])"
@@ -84,6 +88,7 @@ check "failed op skips the rest" 200 '{"input":"/data/in/base.mp4","ops":[{"op":
 check "400: outside the root" 400 '{"input":"/mmp","ops":[{"op":"probe"}]}' "'outside MMP_ROOT' in d['error']"
 check "400: unknown op" 400 '{"input":"/data/in/alpha.png","ops":[{"op":"rm_rf"}]}' "d['ok'] is False"
 check "500: crash (SIGSEGV)" 500 '{"input":"/data/in/alpha.png","ops":[{"op":"test_crash"}]}' "'SIGSEGV' in d['error']"
+check "next request after a crash" 200 '{"input":"/data/in/alpha.png","ops":[{"op":"vips_header"}]}' "d['ok']"
 check "memory limit (2 GB under 1 GB)" 200 '{"input":"/data/in/alpha.png","ops":[{"op":"test_alloc","mb":2048}]}' \
   "d['ok'] is False and 'allocation' in $r[0]['error']"
 check "504: timeout kills the job" 504 '{"input":"/data/in/alpha.png","ops":[{"op":"test_sleep","secs":100}]}' "'timeout' in d['error']"
@@ -108,7 +113,11 @@ if [ -s "$OUT/gone.mp4" ]; then PASS=$((PASS + 1)); echo "PASS  caller gone: the
 
 leftover=$(find "$OUT" -name '.mmp-*' | wc -l)
 if [ "$leftover" = 0 ]; then PASS=$((PASS + 1)); echo "PASS  no temporary outputs left"; else FAIL=$((FAIL + 1)); echo "FAIL  $leftover temporary outputs left"; fi
-curl -s "$URL/metrics" | grep -E '^mmp_'
-echo "server process (pid, threads, rss kB): $(docker top "$NAME" -o pid,nlwp,rss | sed -n 2p)"
+m=$(curl -s "$URL/metrics")
+echo "$m" | grep -E '^mmp_' | grep -v worker_rss
+if echo "$m" | python3 -c 'import sys; m=dict(l.rsplit(" ",1) for l in sys.stdin if l.startswith("mmp_")); sys.exit(0 if int(m["mmp_workers_recycled_total"])>0 and int(m["mmp_workers_lost_total"])>=2 else 1)'; then
+  PASS=$((PASS + 1)); echo "PASS  workers recycled after 8 jobs; crashed and timed-out workers replaced"; else FAIL=$((FAIL + 1)); echo "FAIL  recycle or replace counters"; fi
+curl -s "$URL/health" | python3 -c 'import json,sys; [print("worker", w["pid"], w["last"]) for w in json.load(sys.stdin)["workers"]]'
+echo "processes (pid, threads, rss kB):"; docker top "$NAME" -o pid,nlwp,rss,args | sed 1d
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

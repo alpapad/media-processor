@@ -265,3 +265,31 @@ pub fn temp_output(output: &str, pid: u32) -> PathBuf {
     let name = p.file_name().unwrap().to_string_lossy();
     p.with_file_name(format!(".mmp-{pid}-{name}"))
 }
+
+/// What the server sends a worker: the checked request and its time budget (for the worker's CPU limit).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Envelope {
+    pub timeout_secs: u64,
+    pub request: Request,
+}
+
+/// A worker also takes a bare request (from a shell: `echo '{"input":..}' | media-processor worker`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Incoming {
+    Envelope(Envelope),
+    Request(Request),
+}
+
+impl Incoming {
+    pub fn into_parts(self) -> (Request, u64) {
+        match self {
+            Incoming::Envelope(e) => (e.request, e.timeout_secs),
+            Incoming::Request(r) => {
+                let secs = r.ops.iter().map(|o| o.timeout().as_secs()).sum();
+                (r, secs)
+            }
+        }
+    }
+}

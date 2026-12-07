@@ -4,10 +4,15 @@ An HTTP service for the media work of the core backend. **FFmpeg, libvips and Im
 static executable** (`static-pie`, musl). The image is `FROM scratch` with that one file: no shared libraries,
 no other programs.
 
-- **One process per job.** The server (axum/tokio) never starts a media library. For each request it runs its own
-  executable again as `job`, in a new process group with `RLIMIT_AS`, `RLIMIT_CPU` and no core files, sends the
-  request on stdin and reads one JSON object from stdout. A crash, an out-of-memory or a timeout ends only that job:
-  the server answers 500 or 504 and kills the whole process group.
+- **A pool of worker processes.** The server (axum/tokio) never starts a media library. At start it runs its own
+  executable again `MMP_MAX_WORKERS` times as `worker`, each in its own process group with `RLIMIT_AS` and no core
+  files. A worker takes one job per JSON line on stdin and answers one JSON line on stdout; the libraries start once
+  per worker. Each job gets a CPU-time budget (`RLIMIT_CPU`, set again by the worker for each job).
+- **Isolation and recycling.** A crash, an out-of-memory or a timeout ends only one worker: the server answers 500
+  or 504, kills the worker's process group and starts a new worker. A worker is also replaced after
+  `MMP_WORKER_MAX_JOBS` jobs or when its RSS is above `MMP_WORKER_MAX_RSS_MB`. The libvips operation cache is off,
+  so a worker keeps no images between jobs and never answers for an older file at the same path. The worker moves
+  its stdout away from fd 1, so no library can print into the protocol.
 - **Clean output.** FFmpeg's warnings are in `log`, never mixed with the result (the bug of core's
   `FfmpegRunner.probeDimensionsAndRotation`).
 - **No half-written files.** A job writes `.mmp-<pid>-<name>` and renames it when the op succeeds. The server
@@ -31,6 +36,11 @@ docker run -p 8086:8086 -e MMP_ROOT=/data -v "$PWD/data:/data" media-processor
 # tests: the cstack image gives the FFmpeg/ffprobe that make the test media and check the outputs
 docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media && tests/e2e.sh media-processor /tmp/media
+
+# soak / leak test: random media (Alpine's full FFmpeg: HEVC, AV1, VP8/9, ProRes, ...; damaged copies too)
+tests/random-media.sh /tmp/random 60 80 42
+MMP_ROOT=/tmp/random MMP_WORKER_MAX_JOBS=0 MMP_WORKER_MAX_RSS_MB=0 ./media-processor serve &
+python3 tests/soak.py http://127.0.0.1:8086 /tmp/random 6000 4 1 $!
 ```
 
 ## API
@@ -73,7 +83,11 @@ channels), `audio_streams`, and `video` (the first video stream). `video.rotatio
 `readRotation`; `video.matrix_rotation` is the display-matrix angle, as core's `probeVideo`. `display_width` and
 `display_height` are after rotation.
 
-Response: `ok`, `pid` of the job, `elapsed_ms`, `versions` of the started libraries, `results` (one for each op:
+`/health` lists the workers with what each one reported after its last job (jobs, RSS, threads, open files);
+`/metrics` has `mmp_worker_rss_bytes`, `mmp_workers_started_total`, `mmp_workers_recycled_total` and
+`mmp_workers_lost_total`.
+
+Response: `ok`, `pid` of the worker, `worker` (`jobs`, `rss_kb`, `threads`, `fds` after this job), `elapsed_ms`, `versions` of the started libraries, `results` (one for each op:
 `ok`, `ms`, `result` or `error`; an op with an output adds `output`, `bytes` and, for FFmpeg outputs,
 `output_info`) and `log`.
 
@@ -87,7 +101,9 @@ retry; `Retry-After: 1`), 504 (timeout: the job's process group was killed).
 | `MMP_LISTEN` | `0.0.0.0:8086` | Address |
 | `MMP_MAX_WORKERS` | `4` | Jobs at the same time. One more request gets 503 at once. |
 | `MMP_WORKER_THREADS` | `2` | CPUs of a job: FFmpeg's CPU count (also the filter graph), x264 threads, libvips concurrency |
-| `MMP_WORKER_MEMORY_MB` | `3072` | Address space of a job (`RLIMIT_AS`); 0 = no limit |
+| `MMP_WORKER_MEMORY_MB` | `3072` | Address space of a worker (`RLIMIT_AS`); 0 = no limit |
+| `MMP_WORKER_MAX_JOBS` | `500` | A worker is replaced after this many jobs (0 = never) |
+| `MMP_WORKER_MAX_RSS_MB` | `1024` | A worker is replaced when its RSS after a job is above this (0 = never) |
 | `MMP_MAX_TIMEOUT_SECS` | `1800` | Upper limit of a request. Each op has core's limit (transcode 20 min, remux 5 min, thumbnails 2 min); the request gets their sum. |
 | `MMP_ROOT` | none | When set, every input and output must be inside this folder |
 | `MMP_MAGICK_MEMORY_MB`, `MMP_MAGICK_MAP_MB` | `256`, `512` | ImageMagick resource limits |
@@ -96,6 +112,25 @@ retry; `Retry-After: 1`), 504 (timeout: the job's process group was killed).
 Size a pod as `MMP_MAX_WORKERS × MMP_WORKER_MEMORY_MB` plus a small margin, and
 `terminationGracePeriodSeconds` as the longest job: on SIGTERM the server stops taking requests and waits for
 the running jobs.
+
+## Soak and leak test result (2026-12-07)
+
+7,500 random requests (1 to 3 ops each, 4 at a time) on 164 random files (70 videos in 8 containers and 15 codecs,
+80 images in 15 kinds, 24 damaged copies), 4 workers, no recycling:
+
+- All 7,500 answers were HTTP 200: no worker crashed and no job timed out, damaged files included.
+- Worker RSS: about 20 MB at start, about 40 MB after 50 jobs (warm-up), then flat at 40-43 MB up to about 2,000
+  jobs per worker. Threads after a job: 7-11, back to 1 when idle. Open files: 5, flat.
+- Server: 11.2 -> 11.6 MB, 3 threads, open files back to 26, no zombie processes.
+- One job in one process: peak RSS for 10 and for 60 repeats of each op is the same (within 1 MB).
+
+Errors on clean files, all expected or inherited from core:
+- `remux_mp4` of codecs that MP4 cannot hold by stream copy (VP8, FLV1, H.263, WMV, ProRes). core remuxes only
+  H.264 (VideoRemuxPolicy).
+- Animated WebP as input: FFmpeg cannot decode it (core has the same limit; libvips can read it).
+- `story_mp4` with a crop on a 4:2:2 or 4:4:4 source: core's graph crops to an odd size and the scale fails
+  ("Invalid odd size"). The ffmpeg CLI fails the same way with core's graph: a bug in core (round the crop to even).
+- One random AV1 file that the encoder made broken (Alpine's dav1d and libaom reject it too).
 
 ## Licence note
 

@@ -11,6 +11,7 @@ type VipsImage = c_void;
 extern "C" {
     fn vips_init(argv0: *const c_char) -> c_int;
     fn vips_concurrency_set(concurrency: c_int);
+    fn vips_cache_set_max(max: c_int);
     fn vips_version_string() -> *const c_char;
     fn vips_error_buffer() -> *const c_char;
     fn vips_error_clear();
@@ -39,6 +40,9 @@ pub fn init(concurrency: i32) -> Result<String, String> {
         return Err(take_error());
     }
     unsafe { vips_concurrency_set(concurrency) };
+    // A worker runs many jobs: the operation cache would keep images (memory) and could answer for an older
+    // file at the same path. Off.
+    unsafe { vips_cache_set_max(0) };
     Ok(unsafe { CStr::from_ptr(vips_version_string()) }.to_string_lossy().into_owned())
 }
 

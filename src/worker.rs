@@ -1,15 +1,18 @@
-//! The job process: `media-processor job`. The server starts one for each request (the same binary, run
-//! again), with the request on stdin, rlimits and its own process group. It starts only the libraries its ops
-//! need, runs the ops in order, writes one JSON object on stdout and exits. A crash, an out-of-memory or a
-//! timeout ends only this process.
+//! The worker process: `media-processor worker`. The server keeps a pool of these (the same binary, run
+//! again), each in its own process group with RLIMIT_AS. A worker reads one job per line on stdin, runs its ops in
+//! order and writes one JSON line on stdout, then waits for the next job. The libraries start once per worker,
+//! when the first op needs them. A crash, an out-of-memory or a timeout ends only this worker; the server starts a
+//! new one. The server also replaces a worker after MMP_WORKER_MAX_JOBS jobs or above MMP_WORKER_MAX_RSS_MB.
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufRead, Write};
+use std::os::fd::FromRawFd;
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
 use crate::config::Config;
-use crate::job::{temp_output, Op, Request};
+use crate::job::{temp_output, Incoming, Op, Request};
 use crate::{ff, logcap, magick, vips};
 
 struct Libraries {
@@ -38,23 +41,76 @@ impl Libraries {
 }
 
 pub fn main(config: &Config) -> ! {
-    let mut input = String::new();
-    let request: Result<Request, String> = std::io::stdin()
-        .read_to_string(&mut input)
-        .map_err(|e| e.to_string())
-        .and_then(|_| serde_json::from_str(&input).map_err(|e| e.to_string()));
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => finish(json!({ "ok": false, "error": format!("bad job: {e}") }), 2),
+    // The responses go to the real stdout; fd 1 becomes stderr, so no library can print into the protocol.
+    let mut protocol = unsafe {
+        let fd = libc::dup(1);
+        assert!(fd >= 0, "dup stdout");
+        libc::dup2(2, 1);
+        File::from_raw_fd(fd)
     };
-
     logcap::install();
     ff::set_cpu_count(config.worker_threads);
     let pid = std::process::id();
-    let started = Instant::now();
     let mut libs = Libraries { versions: Map::new(), vips: false, magick: false };
     libs.versions.insert("ffmpeg".into(), json!(ff::version()));
 
+    let mut jobs = 0u64;
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        logcap::take(); // nothing from an earlier job
+        let mut body = match serde_json::from_str::<Incoming>(&line) {
+            Ok(incoming) => {
+                let (request, timeout_secs) = incoming.into_parts();
+                set_cpu_budget(timeout_secs * config.worker_threads as u64 + 30);
+                run_job(&request, config, &mut libs, pid)
+            }
+            Err(e) => json!({ "ok": false, "error": format!("bad job: {e}") }),
+        };
+        jobs += 1;
+        body["worker"] = json!({ "pid": pid, "jobs": jobs, "rss_kb": rss_kb(), "threads": threads(), "fds": fds() });
+        let mut text = serde_json::to_vec(&body).unwrap();
+        text.push(b'\n');
+        if protocol.write_all(&text).and_then(|_| protocol.flush()).is_err() {
+            break;
+        }
+    }
+    std::process::exit(0)
+}
+
+/// RLIMIT_CPU counts the whole life of the process, so each job gets "used so far + its budget".
+fn set_cpu_budget(secs: u64) {
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        let used = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as u64;
+        let lim = libc::rlimit { rlim_cur: (used + secs) as libc::rlim_t, rlim_max: libc::RLIM_INFINITY };
+        libc::setrlimit(libc::RLIMIT_CPU, &lim);
+    }
+}
+
+fn status_field(name: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with(name))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn rss_kb() -> Option<u64> {
+    status_field("VmRSS:")
+}
+
+fn threads() -> Option<u64> {
+    status_field("Threads:")
+}
+
+fn fds() -> Option<usize> {
+    std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count())
+}
+
+fn run_job(request: &Request, config: &Config, libs: &mut Libraries, pid: u32) -> Value {
+    let started = Instant::now();
     let mut results = Vec::new();
     let mut failed = false;
     for op in &request.ops {
@@ -65,7 +121,7 @@ pub fn main(config: &Config) -> ! {
         let t = Instant::now();
         let temp = op.output().map(|o| temp_output(o, pid));
         let temp_str = temp.as_ref().map(|p| p.to_string_lossy().into_owned());
-        let mut outcome = run(op, &request.input, temp_str.as_deref(), config, &mut libs);
+        let mut outcome = run(op, &request.input, temp_str.as_deref(), config, libs);
         if let (Ok(result), Some(temp), Some(output)) = (&mut outcome, &temp, op.output()) {
             match std::fs::rename(temp, output) {
                 Ok(()) => {
@@ -92,17 +148,14 @@ pub fn main(config: &Config) -> ! {
         });
     }
 
-    finish(
-        json!({
-            "ok": !failed,
-            "pid": pid,
-            "elapsed_ms": started.elapsed().as_millis() as u64,
-            "versions": libs.versions,
-            "results": results,
-            "log": logcap::take(),
-        }),
-        0,
-    )
+    json!({
+        "ok": !failed,
+        "pid": pid,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "versions": libs.versions,
+        "results": results,
+        "log": logcap::take(),
+    })
 }
 
 fn run(op: &Op, input: &str, out: Option<&str>, config: &Config, libs: &mut Libraries) -> Result<Value, String> {
@@ -198,12 +251,4 @@ fn output_info(path: &str) -> Value {
         }
         Err(e) => json!({ "error": e }),
     }
-}
-
-fn finish(body: Value, code: i32) -> ! {
-    let mut stdout = std::io::stdout().lock();
-    let _ = serde_json::to_writer(&mut stdout, &body);
-    let _ = stdout.write_all(b"\n");
-    let _ = stdout.flush();
-    std::process::exit(code)
 }
