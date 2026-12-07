@@ -56,6 +56,8 @@ def ops_for(name, n, audio):
             ("video_thumbnail", {"op": "video_thumbnail", "output": out("png")}),
             ("first_frame", {"op": "first_frame", "output": out("png")}),
         ]
+    if m["type"] == "audio":
+        return [("probe", {"op": "probe"}), ("decodes audio", {"op": "decodes", "stream": "0:a:0"})]
     ops = [
         ("vips_header", {"op": "vips_header"}),
         ("thumbnail 1080", {"op": "thumbnail", "output": out("webp"), "width": 1080, "save": "Q=80,strip"}),
@@ -111,6 +113,10 @@ def one_file(name):
         info = {"codec": v.get("codec"), "w": v.get("width"), "h": v.get("height"), "pix_fmt": v.get("pix_fmt"),
                 "secs": p.get("duration_seconds")}
         audio = next((a["index"] for a in p.get("audio_streams", []) if a.get("decodable")), None)
+    elif m["type"] == "audio":
+        _, d = post({"input": f"{MEDIA}/{name}", "ops": [{"op": "probe"}]})
+        p = ((d.get("results") or [{}])[0].get("result")) or {}
+        info = {"codec": (p.get("audio_streams") or [{}])[0].get("codec"), "secs": p.get("duration_seconds")}
     else:
         _, d = post({"input": f"{MEDIA}/{name}", "ops": [{"op": "vips_header"}]})
         p = ((d.get("results") or [{}])[0].get("result")) or {}
@@ -160,14 +166,18 @@ def mean(xs):
 
 print("\ninputs: n, mean / median of file size (MB), width, height, duration (s)")
 per_file = {r["file"]: r for r in rows}
-for t in ("video", "image"):
-    fs = [r for r in per_file.values() if r["type"] == t and r.get("w")]
+for t in ("video", "image", "audio"):
+    fs = [r for r in per_file.values() if r["type"] == t and (r.get("w") or t == "audio")]
     if not fs:
         continue
     col = lambda k: [f[k] for f in fs if f.get(k) is not None]
-    print(f"  {t:6} {len(fs):4}  size {mean(col('bytes')) / 1e6:6.1f} / {pct(col('bytes'), .5) / 1e6:5.1f}  "
-          f"w {mean(col('w')):5.0f} / {pct(col('w'), .5):5}  h {mean(col('h')):5.0f} / {pct(col('h'), .5):5}"
-          + (f"  duration {mean(col('secs')):5.1f} / {pct(col('secs'), .5):5.1f}" if t == "video" else ""))
+    line = f"  {t:6} {len(fs):4}  size {mean(col('bytes')) / 1e6:6.1f} / {pct(col('bytes'), .5) / 1e6:5.1f}"
+    if col("w") and col("h"):
+        line += (f"  w {mean(col('w')):5.0f} / {pct(col('w'), .5):5}"
+                 f"  h {mean(col('h')):5.0f} / {pct(col('h'), .5):5}")
+    if t != "image" and col("secs"):
+        line += f"  duration {mean(col('secs')):5.1f} / {pct(col('secs'), .5):5.1f}"
+    print(line)
 
 print("\ncost of one op (ok ops only): mean wall s, mean CPU s, CPU s per second of video, x realtime (wall)")
 for op in sorted(set(r["op"] for r in rows)):

@@ -24,7 +24,17 @@ fn rational(r: sys::AVRational) -> Option<f64> {
 /// FFmpeg's CPU count for this process: every "auto" thread count follows it, including the filter graph that
 /// ez-ffmpeg always sets to auto (there is no `-filter_threads` in ez-ffmpeg).
 pub fn set_cpu_count(n: u32) {
+    THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
     unsafe { sys::av_cpu_force_count(n as i32) };
+}
+
+static THREADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
+/// An input whose decoders use the worker's thread count. ez-ffmpeg opens decoders with `threads=auto`, and
+/// FFmpeg's frame threading then starts cores + 1 threads.
+fn open(path: &str) -> Input {
+    let n = THREADS.load(std::sync::atomic::Ordering::Relaxed).to_string();
+    Input::from(path).set_video_codec_opt("threads", n)
 }
 
 pub fn version() -> String {
@@ -162,6 +172,40 @@ pub fn color_filter(space: &str, primaries: &str, transfer: &str) -> &'static st
     }
 }
 
+fn parse_sar(s: Option<&str>) -> (i64, i64) {
+    let mut it = s.unwrap_or("1:1").split(':').map(|x| x.parse::<i64>().unwrap_or(0));
+    match (it.next(), it.next()) {
+        (Some(n), Some(d)) if n > 0 && d > 0 => (n, d),
+        _ => (1, 1),
+    }
+}
+
+/// Square pixels, and with `even` an even size of at least 2 (yuv420p and the colorspace filter need it).
+/// The pixel aspect ratio comes from the probe (stream, else codec): FFmpeg's frames do not carry a ratio that is
+/// only in the container. Autorotate has already turned the frame, so a 90/270 rotation inverts the ratio.
+/// Not in core: core keeps non-square pixels, and its colour filter fails on odd sizes.
+fn square_pixels(probe: &Value, even: bool) -> String {
+    let v = &probe["video"];
+    let (mut n, mut d) = parse_sar(v["sar"].as_str());
+    if v["rotation"].as_i64().is_some_and(|r| r.rem_euclid(180) == 90) {
+        std::mem::swap(&mut n, &mut d);
+    }
+    let w = if n == d { "iw".to_string() } else { format!("iw*{n}/{d}") };
+    if even {
+        format!("scale=w=max(2\\,2*trunc({w}/2)):h=max(2\\,2*trunc(ih/2)),setsar=1")
+    } else if n == d {
+        "setsar=1".into()
+    } else {
+        format!("scale=w=max(1\\,round({w})):h=ih,setsar=1")
+    }
+}
+
+/// The colour filter for a picture (PNG) of the video: the HDR tonemap of the video ops, else nothing
+/// (swscale converts SDR to RGB with the frame's own tags). Not in core: core's thumbnails of HDR video are pale.
+fn picture_color(probe: &Value) -> Option<&'static str> {
+    matches!(probe["video"]["color_transfer"].as_str(), Some("arib-std-b67" | "smpte2084")).then_some(HDR_TONEMAP)
+}
+
 /// core's shortEdgeCapFilter.
 fn short_edge_cap(max: u32) -> String {
     let w = format!("2*trunc(min({max}\\,iw)/2)");
@@ -189,7 +233,9 @@ fn story_canvas(display: Option<(i64, i64)>, max_short_side: u32) -> String {
 }
 
 /// core's storyFilterGraph; the output label is `[v]`.
-fn story_graph(color: &str, frame: &str, crop: Option<Crop>, overlay: bool) -> String {
+/// Changed from core: square pixels first, and the colour filter after the scale, so it gets an even size
+/// (core's graph fails with "Invalid odd size" when the crop or the source has an odd size) and a small frame.
+fn story_graph(square: &str, color: &str, frame: &str, crop: Option<Crop>, overlay: bool) -> String {
     let crop = crop
         .map(|c| {
             format!(
@@ -202,7 +248,7 @@ fn story_graph(color: &str, frame: &str, crop: Option<Crop>, overlay: bool) -> S
         })
         .unwrap_or_default();
     let video = format!(
-        "[0:v:0]{crop}{color},scale={frame}:force_original_aspect_ratio=decrease:force_divisible_by=2,\
+        "[0:v:0]{square},{crop}scale={frame}:force_original_aspect_ratio=decrease:force_divisible_by=2,{color},\
 pad={frame}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
     );
     if !overlay {
@@ -237,6 +283,15 @@ fn h264_output(out: &str, crf: u32, preset: &str, threads: u32) -> Output {
         .disable_auto_copy_metadata()
 }
 
+/// An FFmpeg run can end without an error and still write a file with no video (an input without frames).
+fn has_video(out: &str) -> Result<(), String> {
+    let p = probe(out)?;
+    if p["video"].is_null() {
+        return Err("the output has no video stream (the input has no decodable frames)".into());
+    }
+    Ok(())
+}
+
 fn video_tags(probe: &Value) -> (String, String, String, Option<(i64, i64)>) {
     let v = &probe["video"];
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
@@ -256,15 +311,19 @@ pub struct Encode<'a> {
 pub fn transcode_mp4(input: &str, out: &str, e: &Encode) -> Result<Value, String> {
     let probe = probe(input)?;
     let (space, primaries, transfer, _) = video_tags(&probe);
-    let mut vf = color_filter(&space, &primaries, &transfer).to_string();
+    // Changed from core (colour, then cap): square pixels and the cap first, so the colour filter gets an even
+    // size and works on the small frame (an 8K source is converted at 1080p, not at 8K).
+    let mut vf = square_pixels(&probe, true);
     if e.max_short_side > 0 {
         vf = format!("{vf},{}", short_edge_cap(e.max_short_side));
     }
+    vf = format!("{vf},{}", color_filter(&space, &primaries, &transfer));
     let mut o = h264_output(out, e.crf, e.preset, e.threads).add_stream_map("0:v:0").set_video_filter(vf.clone());
     if let (true, Some(a)) = (e.include_audio, e.audio_stream) {
         o = o.add_stream_map(StreamMap::new(format!("0:{a}")).codec("aac"));
     }
-    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    run(FfmpegContext::builder().input(open(input)).output(o).build())?;
+    has_video(out)?;
     Ok(json!({ "filter": vf }))
 }
 
@@ -273,8 +332,8 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
     let (space, primaries, transfer, display) = video_tags(&probe);
     let color = color_filter(&space, &primaries, &transfer);
     let frame = story_canvas(display, e.max_short_side);
-    let graph = story_graph(color, &frame, crop, overlay.is_some());
-    let mut b = FfmpegContext::builder().input(Input::from(input));
+    let graph = story_graph(&square_pixels(&probe, false), color, &frame, crop, overlay.is_some());
+    let mut b = FfmpegContext::builder().input(open(input));
     if let Some(png) = overlay {
         b = b.input(Input::from(png));
     }
@@ -283,6 +342,7 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
         o = o.add_stream_map(StreamMap::new(format!("0:{a}")).codec("aac"));
     }
     run(b.filter_desc(graph.as_str()).output(o).build())?;
+    has_video(out)?;
     Ok(json!({ "canvas": frame, "filter_complex": graph }))
 }
 
@@ -300,19 +360,19 @@ pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, cha
             o.add_stream_map_with_copy(spec)
         };
     }
-    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    run(FfmpegContext::builder().input(open(input)).output(o).build())?;
+    has_video(out)?;
     Ok(json!({}))
 }
 
-fn cut_frame(input: &str, out: &str, seek_us: Option<i64>, scale: bool, one_frame: bool) -> Result<bool, String> {
-    let mut i = Input::from(input);
+/// `vf`: square pixels and the HDR tonemap (see picture_filter), then core's `scale=320:-1` when `scale`.
+fn cut_frame(input: &str, out: &str, vf: &str, seek_us: Option<i64>, scale: bool, one_frame: bool) -> Result<bool, String> {
+    let mut i = open(input);
     if let Some(us) = seek_us {
         i = i.set_start_time_us(us);
     }
-    let mut o = Output::from(out).add_stream_map("0:v:0").set_format_opt("update", "1");
-    if scale {
-        o = o.set_video_filter("scale=320:-1");
-    }
+    let vf = if scale { format!("{vf},scale=320:-1") } else { vf.to_string() };
+    let mut o = Output::from(out).add_stream_map("0:v:0").set_format_opt("update", "1").set_video_filter(vf);
     if one_frame {
         o = o.set_max_video_frames(1);
     }
@@ -321,21 +381,32 @@ fn cut_frame(input: &str, out: &str, seek_us: Option<i64>, scale: bool, one_fram
 }
 
 /// core's makeVideoThumbnailPng: the cover frame; past the end, the last frame; on an error, the first frame.
+/// The filter before a picture of the video: square pixels, and the HDR tonemap when the video is HDR.
+fn picture_filter(probe: &Value) -> String {
+    match picture_color(probe) {
+        // The tonemap needs an even size (yuv420p at its end).
+        Some(tonemap) => format!("{},{tonemap}", square_pixels(probe, true)),
+        None => square_pixels(probe, false),
+    }
+}
+
 pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Result<Value, String> {
+    let probe = probe(input)?;
+    let vf = picture_filter(&probe);
     if let Some(ms) = cover_time_ms.filter(|ms| *ms > 0) {
-        match cut_frame(input, out, Some(ms as i64 * 1000), true, true) {
+        match cut_frame(input, out, &vf, Some(ms as i64 * 1000), true, true) {
             Ok(true) => return Ok(json!({ "frame": "cover" })),
             Ok(false) => {
                 // core: -sseof -1 with -update 1, so the last frame of the last second stays.
-                let last_second = probe(input)?["duration_seconds"].as_f64().map(|d| ((d - 1.0).max(0.0) * 1e6) as i64);
-                if cut_frame(input, out, last_second, true, false).unwrap_or(false) {
+                let last_second = probe["duration_seconds"].as_f64().map(|d| ((d - 1.0).max(0.0) * 1e6) as i64);
+                if cut_frame(input, out, &vf, last_second, true, false).unwrap_or(false) {
                     return Ok(json!({ "frame": "last" }));
                 }
             }
             Err(e) => log::warn!(target: "mmp", "cover frame failed, using the first frame: {e}"),
         }
     }
-    if cut_frame(input, out, None, true, true)? {
+    if cut_frame(input, out, &vf, None, true, true)? {
         Ok(json!({ "frame": "first" }))
     } else {
         Err("ffmpeg produced an empty thumbnail".into())
@@ -343,7 +414,8 @@ pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Re
 }
 
 pub fn first_frame(input: &str, out: &str) -> Result<Value, String> {
-    if cut_frame(input, out, None, false, true)? {
+    let vf = picture_filter(&probe(input)?);
+    if cut_frame(input, out, &vf, None, false, true)? {
         Ok(json!({}))
     } else {
         Err("ffmpeg produced an empty frame".into())
@@ -362,21 +434,21 @@ pub fn animated_webp(input: &str, out: &str, width: u32, quality: u32) -> Result
     if width > 0 {
         o = o.set_video_filter(format!("scale={width}:-1"));
     }
-    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    run(FfmpegContext::builder().input(open(input)).output(o).build())?;
     Ok(json!({}))
 }
 
 /// core's transcodeImageToWebp: `-c:v libwebp -q:v 80`.
 pub fn image_webp(input: &str, out: &str) -> Result<Value, String> {
     let o = Output::from(out).add_stream_map("0:v:0").set_video_codec("libwebp").set_video_qscale(80);
-    run(FfmpegContext::builder().input(Input::from(input)).output(o).build())?;
+    run(FfmpegContext::builder().input(open(input)).output(o).build())?;
     Ok(json!({}))
 }
 
 /// core's decodes: true when FFmpeg decodes the stream to its end. Decode warnings are in the job's `log`.
 pub fn decodes(input: &str, stream: &str) -> Result<Value, String> {
     let o = Output::from("-").set_format("null").add_stream_map(stream.to_string());
-    let r = run(FfmpegContext::builder().input(Input::from(input)).output(o).build());
+    let r = run(FfmpegContext::builder().input(open(input)).output(o).build());
     Ok(json!({ "decodes": r.is_ok(), "error": r.err() }))
 }
 
@@ -399,6 +471,23 @@ mod tests {
         assert_eq!(story_canvas(Some((1920, 1080)), 0), "1080:1920");
         assert_eq!(story_canvas(Some((720, 1280)), 540), "540:960");
         assert_eq!(story_canvas(None, 0), "1080:1920");
+    }
+
+    #[test]
+    fn square_pixels_and_even_size() {
+        let p = |sar: &str, rot: i64| json!({ "video": { "sar": sar, "rotation": rot } });
+        assert_eq!(square_pixels(&p("1:1", 0), false), "setsar=1");
+        assert_eq!(square_pixels(&p("1:1", 0), true), "scale=w=max(2\\,2*trunc(iw/2)):h=max(2\\,2*trunc(ih/2)),setsar=1");
+        assert_eq!(square_pixels(&p("3:4", 0), true), "scale=w=max(2\\,2*trunc(iw*3/4/2)):h=max(2\\,2*trunc(ih/2)),setsar=1");
+        // autorotate has turned the frame: the ratio is inverted
+        assert_eq!(square_pixels(&p("3:4", 90), false), "scale=w=max(1\\,round(iw*4/3)):h=ih,setsar=1");
+        assert_eq!(square_pixels(&json!({ "video": {} }), false), "setsar=1");
+    }
+
+    #[test]
+    fn story_graph_scales_before_colour() {
+        let g = story_graph("setsar=1", "colorspace=bt709", "1080:1920", None, false);
+        assert!(g.find("scale=1080:1920").unwrap() < g.find("colorspace").unwrap(), "{g}");
     }
 
     #[test]

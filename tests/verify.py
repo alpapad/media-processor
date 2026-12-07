@@ -15,7 +15,7 @@
    - pictures: they open, and their aspect ratio is the displayed source's (rotation applied).
 5. Makes a contact sheet for each file: 4 source frames (top) and the same 4 transcode frames (bottom).
 
-  python3 -I tests/verify.py <url> <media folder (= MMP_ROOT)> <out folder (in MMP_ROOT)> [max files] [max pixels]
+  [VERIFY_FILES=a.mp4,b/c.mov] python3 -I tests/verify.py <url> <media folder (= MMP_ROOT)> <out folder (in MMP_ROOT)> [max files] [max pixels]
 
 FFmpeg CLI checks (SSIM, contact sheets) run in the mmp-cstack image (docker build --target cstack -t mmp-cstack .).
 Writes <out>/verify-result.json and <out>/sheets/*.jpg. The outputs stay in <out> to look at; delete them after."""
@@ -155,13 +155,14 @@ by_trait = collections.defaultdict(list)
 for name, p in probes.items():
     for t in traits(p, name):
         by_trait[t].append(name)
-chosen = []
+# VERIFY_FILES: comma-separated files (relative to the media folder) that are always checked, first.
+chosen = [f for f in os.environ.get("VERIFY_FILES", "").split(",") if f in probes]
 PRIORITY = ["dolby-vision", "hdr-pq", "hdr-hlg", "rotated", "non-square-pixels", "odd-size", "12bit",
             "chroma-422-444", "10bit", "several-audio", "surround", "audio-not-decodable", "high-fps", "very-short"]
 order = PRIORITY + sorted((t for t in by_trait if t not in PRIORITY), key=lambda t: len(by_trait[t]))
 for t in [t for t in order if t in by_trait]:  # what phones and cameras make first, then unusual codecs
     for name in sorted(by_trait[t], key=lambda n: manifest[n]["bytes"])[:2]:
-        if name not in chosen and len(chosen) < MAX_FILES:
+        if name not in chosen and len(chosen) < MAX_FILES + len([f for f in os.environ.get("VERIFY_FILES", "").split(",") if f]):
             chosen.append(name)
 print(f"{len(probes)} decodable videos up to {MAX_PIXELS} pixels; {len(chosen)} chosen")
 print("properties (files with it):", {t: len(v) for t, v in sorted(by_trait.items())})
@@ -201,7 +202,10 @@ for i, name in enumerate(chosen):
         check(op, "audio" if want_audio else "no audio", (info.get("audio_codec") == "aac") == want_audio
               if op != "remux" else (info.get("audio_codec") is not None) == want_audio, info.get("audio_codec"))
         od = info.get("duration_seconds") or 0
-        check(op, "duration", abs(od - secs) <= max(0.25, 0.02 * secs), f"{od:.2f} vs {secs:.2f}")
+        if 0 < secs < 86400:  # raw streams have no duration, some headers a wrong one: nothing to compare
+            check(op, "duration", abs(od - secs) <= max(0.25, 0.02 * secs), f"{od:.2f} vs {secs:.2f}")
+        else:
+            check(op, "duration > 0", od > 0, f"{od:.2f} (source duration unknown)")
         check(op, "faststart", out and moov_first(out))
         dv = op1(out, {"op": "decodes", "stream": "0:v:0"}) if out else {}
         check(op, "full decode video", dv.get("ok") and (dv.get("result") or {}).get("decodes", True),

@@ -92,6 +92,9 @@ def ops_for(rnd, name, n):
                 chosen.append({"op": "first_frame", "output": out("png")})
             else:
                 chosen.append({"op": "decodes", "stream": rnd.choice(["0:v:0", "0:a:0"])})
+    elif m["type"] == "audio":
+        for _ in range(rnd.randint(1, 2)):
+            chosen.append(rnd.choice([{"op": "probe"}, {"op": "decodes", "stream": "0:a:0"}]))
     else:
         anim = m.get("kind") in ("gif-anim", "webp-anim")
         menu = ["header", "thumb", "thumb", "magick", "webp"] + (["anim"] * 2 if anim else [])

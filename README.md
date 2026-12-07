@@ -100,7 +100,7 @@ retry; `Retry-After: 1`), 504 (timeout: the job's process group was killed).
 |---|---|---|
 | `MMP_LISTEN` | `0.0.0.0:8086` | Address |
 | `MMP_MAX_WORKERS` | `4` | Jobs at the same time. One more request gets 503 at once. |
-| `MMP_WORKER_THREADS` | `2` | CPUs of a job: FFmpeg's CPU count (also the filter graph), x264 threads, libvips concurrency |
+| `MMP_WORKER_THREADS` | `2` | Threads of each stage of a job: decoder, filter graph (FFmpeg's CPU count), x264, libvips concurrency. The stages run at the same time, so one 4K HEVC transcode at 2 uses about 4 cores. Limit the CPU of the pod, not of a worker. |
 | `MMP_WORKER_MEMORY_MB` | `3072` | Address space of a worker (`RLIMIT_AS`); 0 = no limit |
 | `MMP_WORKER_MAX_JOBS` | `500` | A worker is replaced after this many jobs (0 = never) |
 | `MMP_WORKER_MAX_RSS_MB` | `1024` | A worker is replaced when its RSS after a job is above this (0 = never) |
@@ -132,6 +132,26 @@ Errors on clean files, all expected or inherited from core:
   ("Invalid odd size"). The ffmpeg CLI fails the same way with core's graph: a bug in core (round the crop to even).
 - One random AV1 file that the encoder made broken (Alpine's dav1d and libaom reject it too).
 
+## Differences from core (on purpose)
+
+Found with `tests/verify.py` (outputs checked against the source, 2026-12-08):
+
+- **Square pixels.** Every video output and every picture has square pixels. The pixel aspect ratio comes from
+  the probe (stream, else codec); FFmpeg's frames do not carry a ratio that is only in the container, and before
+  this fix a 4:3 source with 3:4 pixels became 16:9. core keeps non-square pixels, and its thumbnails ignore them.
+- **Scale before colour.** The short-side cap (transcode) and the canvas scale (story) run before the colour
+  filter. core's order fails with "Invalid odd size" on odd sizes (an odd source, or a story crop), and converts
+  the colour of an 8K source at 8K: a 4K HLG transcode now takes 35 s instead of 78 s, peak RSS 596 MB instead
+  of 966 MB.
+- **HDR pictures.** `video_thumbnail` and `first_frame` use the HDR tonemap of the video ops. core's pictures of
+  HDR video have pale, wrong colours.
+- **No empty outputs.** transcode, story and remux fail when the output has no video stream (for example an
+  input with no frames). Before, remux of an init segment gave "ok" and an empty MP4.
+- **Decoder threads** are `MMP_WORKER_THREADS`, not FFmpeg's "auto" (cores + 1).
+
+Known gap: **Dolby Vision profile 5** (IPT colour space, no HDR10 base layer) gets wrong colours (purple and green),
+the same as core. Upstream FFmpeg has no CPU path for it; libplacebo needs Vulkan. Profiles 8.1 and 8.4 are correct.
+
 ## Licence note
 
 x264 is GPL and is linked statically, so this binary is under the GPL when it is given to others. An internal
@@ -144,7 +164,7 @@ service is not distribution.
   coder first (for example `heic:` for HEIC with a generic `ftyp` brand). Not ported yet.
 - AVIF: libheif has the dav1d decoder, but no AVIF file was tested.
 - Threads differ from core: core passes `-threads N` before `-i`, which sets the decoder threads only, so core's
-  x264 uses all CPUs of the host. Here FFmpeg's CPU count is `MMP_WORKER_THREADS` for every stage, x264 included.
+  x264 uses all CPUs of the host. Here every stage has `MMP_WORKER_THREADS` threads, x264 included.
 - The output files are visually equal to the ffmpeg CLI's, not byte-identical (PSNR 42.9 dB, size -3 %; see the
   spike).
 `spikes/ez-ffmpeg/RESULTS.md` has the first spike and its comparison with the ffmpeg CLI.
