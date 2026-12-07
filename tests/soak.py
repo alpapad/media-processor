@@ -11,6 +11,7 @@ import concurrent.futures as cf
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -113,6 +114,30 @@ def ops_for(rnd, name, n):
     return chosen
 
 
+def output_problems(op, info):
+    """Structure of a transcode_mp4 / story_mp4 output (output_info from the worker)."""
+    p = []
+    if info.get("error"):
+        return [f"{op['op']}: output does not open: {info['error'][:100]}"]
+    if info.get("video_codec") != "h264":
+        p.append(f"{op['op']}: video codec {info.get('video_codec')}")
+    if info.get("pix_fmt") != "yuv420p":
+        p.append(f"{op['op']}: pix_fmt {info.get('pix_fmt')}")
+    w, h = info.get("width") or 0, info.get("height") or 0
+    if not w or not h or w % 2 or h % 2:
+        p.append(f"{op['op']}: size {w}x{h}")
+    if info.get("color_transfer") != "bt709":
+        p.append(f"{op['op']}: transfer {info.get('color_transfer')}")
+    if (info.get("audio_codec") == "aac") != (op.get("audio_stream") is not None):
+        p.append(f"{op['op']}: audio {info.get('audio_codec')} (audio_stream {op.get('audio_stream')})")
+    cap = op.get("max_short_side") or 0
+    if op["op"] == "transcode_mp4" and cap and min(w, h) > cap:
+        p.append(f"{op['op']}: short side {min(w, h)} > cap {cap}")
+    if not (info.get("duration_seconds") or 0) > 0:
+        p.append(f"{op['op']}: duration {info.get('duration_seconds')}")
+    return p
+
+
 def proc(pid):
     try:
         st = open(f"/proc/{pid}/status").read()
@@ -153,8 +178,12 @@ def one(n):
     t = time.time()
     code, d = post({"input": f"{MEDIA}/{name}", "ops": ops})
     secs = time.time() - t
-    for r in d.get("results", []):
+    bad_out = []
+    for op, r in zip(ops, d.get("results", [])):
         o = r.get("result") or {}
+        info = o.get("output_info")
+        if r.get("ok") and info and op["op"] in ("transcode_mp4", "story_mp4"):
+            bad_out += output_problems(op, info)
         if o.get("output"):
             try:
                 os.remove(o["output"])
@@ -165,7 +194,7 @@ def one(n):
         done += 1
         results.append({"n": n, "file": name, "ops": [o["op"] for o in ops], "code": code, "ok": d.get("ok"),
                         "secs": secs, "errors": [(r["op"], r.get("error")) for r in d.get("results", []) if not r.get("ok") and not r.get("skipped")],
-                        "error": d.get("error")})
+                        "error": d.get("error"), "bad_output": bad_out})
         if w.get("pid"):
             worker_series[w["pid"]].append((w["jobs"], w["rss_kb"], w["threads"], w["fds"]))
         if done % 100 == 0:
@@ -197,6 +226,14 @@ clean_fail = [(r["file"], op, e) for r in results for op, e in r["errors"] if "d
 print(f"\nerrors on clean (not damaged) files: {len(clean_fail)}")
 for f, op, e in sorted(set((f, op, (e or "")[:140]) for f, op, e in clean_fail))[:30]:
     print("  ", f, manifest[f].get("container", manifest[f].get("kind")), manifest[f].get("vcodec", ""), op, "->", e)
+
+outs = collections.Counter(p.split(":")[0] + ":" + re.sub(r"[0-9]+", "N", p.split(":", 1)[1])
+                           for r in results for p in r["bad_output"])
+print(f"\noutputs with a wrong structure: {sum(1 for r in results if r['bad_output'])} requests")
+for k, c in outs.most_common(15):
+    print(f"  {c:4} {k}")
+for r in [r for r in results if r["bad_output"]][:10]:
+    print("  ", r["file"], r["bad_output"][:3])
 
 print("\nworkers: jobs, RSS (MB) after job 1 / 10 / 50 / 100 / 200 / last, max threads after a job, max fds")
 for pid, s in sorted(worker_series.items()):

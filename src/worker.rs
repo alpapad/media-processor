@@ -101,6 +101,28 @@ fn rss_kb() -> Option<u64> {
     status_field("VmRSS:")
 }
 
+/// User + system CPU time of the process, all threads.
+fn cpu_ms() -> u64 {
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut u);
+        let t = |v: libc::timeval| v.tv_sec as u64 * 1000 + v.tv_usec as u64 / 1000;
+        t(u.ru_utime) + t(u.ru_stime)
+    }
+}
+
+/// Peak RSS (VmHWM) since the last reset_peak_rss().
+fn peak_rss_kb() -> Option<u64> {
+    status_field("VmHWM:")
+}
+
+/// Sets the kernel's peak RSS counter back to the current RSS ("5" > /proc/self/clear_refs), so the
+/// next VmHWM is the peak of one op. Returns the RSS at the reset.
+fn reset_peak_rss() -> Option<u64> {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    rss_kb()
+}
+
 fn threads() -> Option<u64> {
     status_field("Threads:")
 }
@@ -118,6 +140,8 @@ fn run_job(request: &Request, config: &Config, libs: &mut Libraries, pid: u32) -
             results.push(json!({ "op": op.name(), "ok": false, "skipped": true }));
             continue;
         }
+        let rss_before = reset_peak_rss();
+        let cpu_before = cpu_ms();
         let t = Instant::now();
         let temp = op.output().map(|o| temp_output(o, pid));
         let temp_str = temp.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -136,14 +160,16 @@ fn run_job(request: &Request, config: &Config, libs: &mut Libraries, pid: u32) -
             }
         }
         let ms = t.elapsed().as_millis() as u64;
+        let mem = json!({ "rss_before_kb": rss_before, "peak_rss_kb": peak_rss_kb(), "rss_after_kb": rss_kb(),
+            "cpu_ms": cpu_ms().saturating_sub(cpu_before) });
         results.push(match outcome {
-            Ok(result) => json!({ "op": op.name(), "ok": true, "ms": ms, "result": result }),
+            Ok(result) => json!({ "op": op.name(), "ok": true, "ms": ms, "mem": mem, "result": result }),
             Err(error) => {
                 failed = true;
                 if let Some(temp) = &temp {
                     let _ = std::fs::remove_file(temp);
                 }
-                json!({ "op": op.name(), "ok": false, "ms": ms, "error": error })
+                json!({ "op": op.name(), "ok": false, "ms": ms, "mem": mem, "error": error })
             }
         });
     }

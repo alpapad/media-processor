@@ -94,6 +94,9 @@ unsafe fn stream(st: &sys::AVStream) -> Value {
         m.insert("display_width".into(), json!(if swap { p.height } else { p.width }));
         m.insert("display_height".into(), json!(if swap { p.width } else { p.height }));
         m.insert("rotation".into(), json!(rotation));
+        // Pixel aspect ratio (stream, else codec), "num:den"; None when unknown.
+        let sar = if st.sample_aspect_ratio.num > 0 { st.sample_aspect_ratio } else { p.sample_aspect_ratio };
+        m.insert("sar".into(), json!((sar.num > 0 && sar.den > 0).then(|| format!("{}:{}", sar.num, sar.den))));
         m.insert("matrix_rotation".into(), json!(matrix_rotation));
         m.insert("pix_fmt".into(), json!(text(sys::av_get_pix_fmt_name(pix))));
         m.insert("color_range".into(), json!(text(sys::av_color_range_name(p.color_range))));
