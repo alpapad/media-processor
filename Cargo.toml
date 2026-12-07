@@ -1,0 +1,13 @@
+[package]
+name = "media-processor"
+version = "0.1.0"
+edition = "2021"
+description = "PoC: HTTP media worker. libav*, libvips and MagickWand linked; one forked process per request."
+publish = false
+
+# No crates: only the Rust standard library and the system C libraries (see build.rs).
+[dependencies]
+
+[profile.release]
+opt-level = 2
+debug = 1
