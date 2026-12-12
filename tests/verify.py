@@ -18,7 +18,7 @@
   [VERIFY_FILES=a.mp4,b/c.mov] python3 -I tests/verify.py <url> <media folder (= MMP_ROOT)> <out folder (in MMP_ROOT)> [max files] [max pixels]
 
 FFmpeg CLI checks (SSIM, contact sheets) run in the mmp-cstack image (docker build --target cstack -t mmp-cstack .).
-Writes <out>/verify-result.json and <out>/sheets/*.jpg. The outputs stay in <out> to look at; delete them after."""
+Writes <out>/verify-result.json (with the peak memory and CPU time of each op) and <out>/sheets/*.jpg. The outputs stay in <out> to look at; delete them after."""
 
 import collections
 import json
@@ -276,13 +276,17 @@ for i, name in enumerate(chosen):
 
     # 5. contact sheet: source (top, tonemapped like core when HDR) and transcode (bottom) at 10/35/60/85 %
     sheet = None
-    if ops["transcode"].get("ok") and secs > 0:
-        ins, flt = [], []
-        times = [secs * f for f in (0.1, 0.35, 0.6, 0.85)]
-        for k, t in enumerate(times):
+    def sheet_inputs(times):
+        ins = []
+        for t in times:
             ins += ["-ss", f"{t:.3f}", "-i", src]
-        for k, t in enumerate(times):
+        for t in times:
             ins += ["-ss", f"{t:.3f}", "-i", f"{base}-transcode.mp4"]
+        return ins
+
+    if ops["transcode"].get("ok") and secs > 0:
+        flt = []
+        ins = sheet_inputs([secs * f for f in (0.1, 0.35, 0.6, 0.85)])
         box = "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:-1:-1,setsar=1,format=yuv420p"
         for k in range(8):
             pre = (HDR_REF + ",") if hdr and k < 4 else ""
@@ -291,6 +295,9 @@ for i, name in enumerate(chosen):
         flt.append("".join(f"[f{k}]" for k in range(8)) + f"xstack=inputs=8:layout={layout}")
         sheet = f"{OUT}/sheets/{i:02d}.jpg"
         code, err = ffmpeg([*ins, "-filter_complex", ";".join(flt), "-frames:v", "1", "-update", "1", "-y", sheet])
+        if code:  # files with very few frames (one frame in 1 s): a seek finds no frame; use the first frame
+            code, err = ffmpeg([*sheet_inputs([0, 0, 0, 0]), "-filter_complex", ";".join(flt), "-frames:v", "1",
+                                "-update", "1", "-y", sheet])
         if code:
             sheet = None
             check("sheet", "contact sheet", False, err.strip().splitlines()[-1:])
@@ -299,7 +306,7 @@ for i, name in enumerate(chosen):
     report.append({"n": i, "file": name, "traits": tr, "codec": v.get("codec"), "pix_fmt": v.get("pix_fmt"),
                    "size": f"{v.get('width')}x{v.get('height')}", "display": f"{dw}x{dh}",
                    "transfer": v.get("color_transfer"), "rotation": v.get("rotation"), "secs": secs, "ssim": ssim,
-                   "sheet": sheet, "checks": checks})
+                   "sheet": sheet, "checks": checks, "mem": {k: o.get("mem") for k, o in ops.items()}})
     print(f"\n[{i:02d}] {name}\n     {v.get('codec')} {v.get('pix_fmt')} {v.get('width')}x{v.get('height')} "
           f"-> shown {dw}x{dh}, {v.get('color_transfer')}, rot {v.get('rotation')}, {secs:.1f} s; {', '.join(tr)}")
     print(f"     {len(checks) - len(bad)}/{len(checks)} checks ok" + (f", SSIM Y {ssim:.3f}" if ssim else ""))
