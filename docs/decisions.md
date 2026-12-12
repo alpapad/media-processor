@@ -62,20 +62,53 @@ The same as core (tested): no metadata in the outputs (no GPS, title, chapter or
 `-map_metadata -1 -map_chapters -1`); `decodes` is false for a stream with corrupted audio; core's time limits for
 each op.
 
+## The media calls (`/v1/media/check`, `/v1/media/process`)
+
+The caller sends every setting and plan limit ([media-api.md](media-api.md#limits-and-options-come-from-the-caller)).
+These **fixed rules** stay in the service as constants, ported from core:
+
+| Constant | Value | core source |
+|---|---|---|
+| Remux: H.264 level | at most 4.2 | `VideoRemuxPolicy` |
+| Remux: frame rate | at most 60.5 fps | `VideoRemuxPolicy` |
+| Remux: audio | AAC-LC copied; another decodable codec is re-encoded | `VideoRemuxPolicy` |
+| Crop: smallest side; tolerance | 0.01; 1e-6 | `VideoCrop` |
+| Trim: end tolerance; shortest span | 200 ms; 100 ms | `VideoTrim` |
+| Overlay: PNG, largest side; ratio | 4096; 9:16 ± 2 % | the story overlay check |
+| Lossless WebP | only a PNG or WebP source with real alpha (a band minimum below the opaque value) | `WebpEncoding` |
+| Wide gamut | an ICC profile wider than sRGB (Display P3 and wider) | `IccGamut` |
+| JPEG, PNG, WebP, GIF metadata | the chunks and segments that each format keeps | `JpegMetadataStripper` and the PNG/WebP/GIF rules |
+| NSFW frames | 224 × 224 RGB, bilinear; 10 seek frames in the middle of 10 slots, else one each N s; plus the cover | `NsfwFrameExtractor` |
+| Clean original: largest file read into memory | 256 MiB | — (a limit of the service) |
+
+**Differences from core** (on purpose):
+
+| Difference | Why | Tag |
+|---|---|---|
+| The type comes from the bytes of the file (`declared_type` is only a hint). | A wrong extension or MIME type cannot choose the decoder. | tested (100 files) |
+| Animated GIF: the frames are counted from the blocks of the file. core asks ffprobe for `nb_frames`. | The same answer without a probe. | tested (4 GIFs) |
+| Animated WebP: libvips makes the animated WebP (FFmpeg cannot decode one), and the NSFW frame is the thumbnail. ffprobe gives `nb_frames=N/A` for it, so core does not find the animation. | The animation stays. | measured (ffprobe); what core then outputs is inferred |
+| An animated WebP is never larger than the source, and its thumbnail is `thumbnail_width` wide. | No upscale. | |
+| The flatten colour is the opaque white of the band format (255 for 8 bits, 65535 for 16 bits). core uses 255. | For a 16-bit image, 255 is almost black. | inferred |
+| Greyscale (4:0:0) video: the colour filter uses `iall=bt709`. | With core's filter, transcode and story fail ("Invalid argument provided to filter graph processing") on `gray`, `gray10le` and `gray12le` sources. | measured with core's filter in this service (3 quick-brown-fox files); inferred for core |
+| A full-range source (`yuvj420p`, `pc` range) gives a limited-range `yuv420p` output. | With core's filter the output was `yuvj420p` (full range). Players that expect TV range show it with wrong levels. | measured (hevc_4k50P, MVI_1724: now `yuv420p`, `tv`, the same luma levels as the source) |
+| The optimal WebP of a wide-gamut photo keeps its ICC profile with libvips `keep=icc`. core embeds the profile itself (`WebpIcc`). | The same result, less code. | tested (HEIC: ICCP chunk present) |
+| The megapixel limit is also checked at upload (`TOO_MANY_PIXELS`). | The upload is refused at once, not later in the job. | |
+| CPU limit (RLIMIT_CPU) is a backstop: wall time × the CPUs of the worker + 30 s. The step limits and the wall time stop a slow job. | Before, a long 4K job could stop with SIGXCPU before its time limit. | |
+| HEIC/HEIF/AVIF clean original: a new JPEG (`clean.heic_to`, `clean.quality`), turned upright, with the ICC profile only. | HEIC metadata cannot be removed without a re-encode. core keeps the HEIC with its metadata (GPS). | tested (57 keys → 0) |
+
 ## Known gaps
 
 | Gap | Effect | Tag | Possible fix |
 |---|---|---|---|
-| **CPU budget is too small for long jobs.** `RLIMIT_CPU` = time limit × `MMP_WORKER_THREADS` + 30 s, but one job uses about 4.3 cores at 2 threads. | A long 4K transcode can stop with SIGXCPU (500) after about 9.5 min, before its 20 min time limit. | measured cores (4.3 on a 4K HLG transcode, 2.9 on an 8K one, at 2 threads); the SIGXCPU itself not tested | Multiply by the number of stages (for example × 3 × threads), or only use the wall-time limit. |
 | **8K at full size needs more than 3 GB.** | `transcode_mp4` with no cap and `first_frame` of 8K HDR fail with "Memory allocation error" (a clean error, HTTP 200). `video_thumbnail` of 8K works at 2.9 GB, close to the limit. Before 7991590, x264 could also crash (SIGSEGV, HTTP 500). | measured | Scale before the tonemap for pictures; cap the size of full-size outputs; or a larger `MMP_WORKER_MEMORY_MB` for fewer workers. |
-| **Profile 5 is slow.** About 3.6 s of wall time and 6.7 s of CPU more for each second of 1080p video. | A 1080p profile 5 video longer than about 3 min stops at the CPU budget (500), and one longer than about 4 min at the time limit (inferred). | measured cost; inferred limit | A 3D lookup table for each scene (the RPU changes rarely). |
+| **Profile 5 is slow.** About 3.6 s of wall time and 6.7 s of CPU more for each second of 1080p video. | A long profile 5 video can stop at the transcode time limit (`retry`, `TIMEOUT`). A 4K 30 fps file of 500 MB took 253 s in `/v1/media/process` (2026-12-12). | measured cost | A 3D lookup table for each scene (the RPU changes rarely). |
 | **Profile 5 edge cases.** No configuration record, not `yuv420p10le`, RPU with no display-management metadata. | Wrong colours, with a warning (see [architecture.md](architecture.md#dolby-vision-profile-5)). | inferred | |
-| **`magick_normalize` gives ImageMagick the raw path.** core's `MagickRunner` reads the magic bytes and sets the coder first (for example `heic:` for HEIC with a generic `ftyp` brand). | Some HEIC files that core reads can fail here. | inferred | Port core's magic-byte check. |
 | **Image formats not in the build:** JPEG XL, JPEG 2000, AVIF sequences (`.avifs`) in libvips, some BMP variants. | `vips_header` and `thumbnail` fail for them. | measured | Add the loaders if core needs them (not verified what core's hosts have). |
-| **Animated WebP as input** for FFmpeg ops. | FFmpeg cannot decode it (core has the same limit). | measured | |
 | **Shutdown** does not wait for a job whose caller already went away. | That job can stop at shutdown; its temporary output stays as `.mmp-*`. | inferred; not tested | Track the job tasks and wait for them. |
 | **Not pinned:** x264 (`stable` branch) and the Alpine `-static` packages. | Two builds at different times can have different versions. | inferred | Pin x264 to a commit; use a dated Alpine image digest. |
-| **Not done:** presigned URLs, core's `vips stats` and `flatten` steps, aarch64. | | | |
+| **Not done:** presigned URLs, aarch64. The admin port (health and metrics on a port of their own) is not decided. | | | |
+| **libvips and ImageMagick steps have no step limit** in `/v1/media/process`. They cannot be stopped inside the worker. | A slow image step stops only at `time_limit_seconds` (504, the worker is killed). | inferred | Run them on a thread and retire the worker at the step limit. |
 | **Not verified:** AVIF still images through libheif and dav1d (only `.avifs` sequences were in the samples, and they fail in libvips). | | not verified | |
 | **Throughput** was measured on a workstation, not on the production nodes. | | | Run `tests/throughput.py` on a production node type. |
 

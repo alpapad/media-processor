@@ -254,7 +254,7 @@ fn reply(status: StatusCode, body: Value) -> Response {
 
 fn bad_request(st: &AppState, e: String) -> Response {
     st.stats.bad_requests.fetch_add(1, Ordering::Relaxed);
-    reply(StatusCode::BAD_REQUEST, json!({ "ok": false, "status": "rejected", "retryable": false, "error": e }))
+    reply(StatusCode::BAD_REQUEST, json!({ "ok": false, "status": "bad_request", "retryable": false, "error": e }))
 }
 
 async fn process(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -333,7 +333,7 @@ async fn dispatch(st: Arc<AppState>, work: Work, timeout: std::time::Duration, h
         response
     });
     job.await.unwrap_or_else(|e| {
-        reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": format!("job task: {e}") }))
+        reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "status": "retry", "retryable": true, "reason": "WORKER_DIED", "error": format!("job task: {e}") }))
     })
 }
 
@@ -362,7 +362,7 @@ async fn run_on_worker(st: &AppState, request: Work, timeout: std::time::Duratio
                 st.stats.failed.fetch_add(1, Ordering::Relaxed);
                 return reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "ok": false, "error": format!("cannot start a worker: {e}") }),
+                    json!({ "ok": false, "status": "retry", "retryable": true, "reason": "WORKER_DIED", "error": format!("cannot start a worker: {e}") }),
                 );
             }
         },

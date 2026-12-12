@@ -3,6 +3,12 @@
 An HTTP service that converts and inspects media files: probe videos, transcode to MP4, make 9:16 story videos,
 remux, take video thumbnails, make animated WebP, and make image thumbnails and normalized images.
 
+The caller's main API is **two calls for each file** ([docs/media-api.md](docs/media-api.md)):
+`POST /v1/media/check` at upload (the upload rules, a clean original without metadata) and
+`POST /v1/media/process` in the background job (all the outputs: the optimal file, the thumbnail, the NSFW frames).
+The caller sends every setting and plan limit; the format rules of the caller's old pipeline are in the service.
+`POST /v1/process` is the low-level op API below.
+
 **FFmpeg 8.1.4, libvips 8.18.2 and ImageMagick 7.1.2 are linked into one static executable** (`static-pie`, musl).
 The container image is `FROM scratch` with that one file: no shared libraries, no shell, no other programs.
 
@@ -68,8 +74,9 @@ curl -s localhost:8086/v1/process -H 'content-type: application/json' -d '{
   "input": "/data/my-video.mov",
   "ops": [
     {"op": "probe"},
-    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "audio_stream": 1, "max_short_side": 720},
-    {"op": "video_thumbnail", "output": "/data/out/thumb.png", "cover_time_ms": 1500}
+    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "crf": 23, "preset": "veryfast",
+     "include_audio": true, "audio_stream": 1, "max_short_side": 720},
+    {"op": "video_thumbnail", "output": "/data/out/thumb.png", "cover_time_ms": 1500, "width": 320}
   ]}'
 ```
 
@@ -114,7 +121,9 @@ read and write inside one folder.
 
 | Method and path | Use |
 |---|---|
-| `POST /v1/process` | Run one job. Body: a JSON request (at most 1 MB). |
+| `POST /v1/media/check` | The upload check of one file. See [docs/media-api.md](docs/media-api.md). |
+| `POST /v1/media/process` | All the outputs of one file. See [docs/media-api.md](docs/media-api.md). |
+| `POST /v1/process` | Run one job of ops. Body: a JSON request (at most 1 MB). |
 | `GET /health` | Liveness and state: `{"ok": true, "version", "pid", "busy", "max_workers", "workers": [{"pid", "last": {"jobs", "rss_kb", "threads", "fds"}}]}` |
 | `GET /metrics` | Prometheus metrics. See [Monitoring](#monitoring). |
 
@@ -125,8 +134,9 @@ read and write inside one folder.
   "input": "/data/in/video.mov",
   "ops": [
     {"op": "probe"},
-    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "audio_stream": 1, "max_short_side": 1080},
-    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500}
+    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "crf": 23, "preset": "veryfast", "include_audio": true,
+     "audio_stream": 1, "max_short_side": 1080},
+    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500, "width": 320}
   ]
 }
 ```
@@ -142,22 +152,24 @@ Rules (a broken rule gives 400):
   op in the same request. An existing file is replaced.
 - **The output format comes from the file extension** (`.mp4`, `.png`, `.webp`, `.jpg`, ...).
 - Unknown fields are an error. A misspelt field name never goes through silently.
+- **The caller's settings have no default** (CRF, preset, widths, quality, save options): a missing one is a 400.
+  The tables mark the fields that can be left out as "optional".
 
 Time limit of a request: the sum of the limits of its ops (in the tables below), at most `MMP_MAX_TIMEOUT_SECS`.
 
 ### Video ops
 
-| op | Does | Fields (default) | Limit |
+| op | Does | Fields | Limit |
 |---|---|---|---|
 | `probe` | Reads the container and all streams | — | 15 s |
 | `decodes` | Decodes one stream to the end. Result: `decodes` (true or false) and `error`. The op itself stays `ok` | `stream`: FFmpeg stream specifier, for example `0:a:0` | 5 min |
-| `transcode_mp4` | MP4: H.264 + AAC | `output`; `crf` (23); `preset` (`veryfast`); `include_audio` (true); `audio_stream` (none = no audio); `max_short_side` (0 = no limit) | 20 min |
-| `story_mp4` | 9:16 story MP4, with an optional crop and a PNG overlay | as `transcode_mp4`, plus `overlay` (path of a PNG) and `crop` | 20 min |
-| `remux_mp4` | MP4 by stream copy (no video re-encode) | `output`; `audio_stream` (none); `reencode_audio` (false); `audio_channels` (none) | 5 min |
-| `video_thumbnail` | PNG, 320 pixels wide | `output`; `cover_time_ms` (none = first frame) | 2 min |
+| `transcode_mp4` | MP4: H.264 + AAC | `output`; `crf`; `preset`; `include_audio`; `max_short_side` (0 = no limit); `audio_stream` (optional; none = no audio); `crop`, `trim` (optional) | 20 min |
+| `story_mp4` | 9:16 story MP4, with an optional crop and a PNG overlay | as `transcode_mp4`, plus `overlay` (optional, path of a PNG) | 20 min |
+| `remux_mp4` | MP4 by stream copy (no video re-encode) | `output`; `audio_stream`, `reencode_audio`, `audio_channels` (all optional) | 5 min |
+| `video_thumbnail` | PNG, `width` pixels wide | `output`; `width`; `cover_time_ms` (optional; none = first frame) | 2 min |
 | `first_frame` | PNG of the first frame, full size | `output` | 2 min |
-| `animated_webp` | Animated WebP from an animated GIF or a short video | `output`; `width` (0 = source width); `quality` (75) | 5 min |
-| `image_webp` | WebP from an image, with FFmpeg | `output` | 2 min |
+| `animated_webp` | Animated WebP from an animated GIF or a short video | `output`; `width` (0 = source width); `quality` | 5 min |
+| `image_webp` | WebP from an image, with FFmpeg | `output`; `quality` | 2 min |
 
 **`probe`** result:
 
@@ -231,10 +243,10 @@ input of this op (FFmpeg cannot decode it).
 
 ### Image ops
 
-| op | Library | Does | Fields (default) | Limit |
+| op | Library | Does | Fields | Limit |
 |---|---|---|---|---|
 | `vips_header` | libvips | Reads the image header | — | 15 s |
-| `thumbnail` | libvips | Shrinks to a width, auto-rotates, converts to sRGB | `output`; `width`; `save` (save options, for example `Q=80,strip`); `import_srgb` (false) | 2 min |
+| `thumbnail` | libvips | Shrinks to a width, auto-rotates, converts to sRGB | `output`; `width`; `save` (save options, for example `Q=80,keep=none`; can be empty); `import_srgb` | 2 min |
 | `magick_normalize` | ImageMagick | Reads, auto-orients, shrinks into a square box, sRGB, strips metadata, writes | `output`; `cap` (box size in pixels); `jpeg_size` (read hint for big JPEGs, for example `"4096x4096"`) | 2 min |
 
 - **`vips_header`** result: `width`, `height`, `bands`, `has_alpha`, `orientation` (EXIF, or null), `loader`.
@@ -346,11 +358,12 @@ Environment variables:
 | `MMP_LISTEN` | `0.0.0.0:8086` | Listen address. |
 | `MMP_ROOT` | none | When set, every input, output and overlay must be inside this folder. **Set it in production.** |
 | `MMP_MAX_WORKERS` | `4` | Number of workers = jobs at the same time. One more request gets 503. |
+| `MMP_CHECK_WORKERS` | `1` | Workers kept for `/v1/media/check`: `/v1/media/process` and `/v1/process` use at most `MMP_MAX_WORKERS` minus this. |
 | `MMP_WORKER_THREADS` | `2` | Threads of each stage of a job (decoder, filters, encoder, libvips). The stages run at the same time, so one job uses more cores than this: a 4K HEVC transcode at 2 threads uses about 4 cores. |
 | `MMP_WORKER_MEMORY_MB` | `3072` | Memory limit of each worker (address space, `RLIMIT_AS`). 0 = no limit. |
 | `MMP_WORKER_MAX_JOBS` | `500` | A worker is replaced after this many jobs. 0 = never. |
 | `MMP_WORKER_MAX_RSS_MB` | `1024` | A worker is replaced when its memory after a job is above this. 0 = never. |
-| `MMP_MAX_TIMEOUT_SECS` | `1800` | Upper limit of the time of one request. |
+| `MMP_MAX_TIMEOUT_SECS` | `3600` | Upper limit of the time of one request (`time_limit_seconds` of a media call). |
 | `MMP_MAGICK_MEMORY_MB`, `MMP_MAGICK_MAP_MB` | `256`, `512` | ImageMagick memory limits. |
 | `MMP_TEST_OPS` | `0` | `1` turns on the test ops `test_crash`, `test_sleep` (`secs`) and `test_alloc` (`mb`). For tests only. |
 

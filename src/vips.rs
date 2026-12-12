@@ -329,3 +329,35 @@ pub fn clean_reencode(input: &str, output: &str, quality: u32) -> Result<(i32, i
     }
     Ok(unsafe { (vips_image_get_width(upright.0), vips_image_get_height(upright.0)) })
 }
+
+/// An animated WebP: every frame (`n=-1`), at most `width` wide (never larger), saved as an animated WebP with
+/// `save` options. Streamed: no frame list in memory. FFmpeg has no animated WebP decoder, so this is libvips.
+pub fn animated_webp(input: &str, output: &str, width: i32, save: &str) -> Result<(i32, i32), String> {
+    let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
+    let target = CString::new(format!("{output}[{save}]")).map_err(|_| "output has a zero byte")?;
+    let all = Image(unsafe { vips_image_new_from_file(c_input.as_ptr(), c"n".as_ptr(), -1 as c_int, null::<c_char>()) });
+    if all.0.is_null() {
+        return Err(take_error());
+    }
+    let mut out: *mut VipsImage = std::ptr::null_mut();
+    let ret = unsafe {
+        vips_thumbnail_image(all.0, &mut out, width, c"height".as_ptr(), UNBOUNDED_HEIGHT, c"size".as_ptr(),
+            VIPS_SIZE_DOWN, null::<c_char>())
+    };
+    if ret != 0 {
+        return Err(take_error());
+    }
+    let image = Image(out);
+    if unsafe { vips_image_write_to_file(image.0, target.as_ptr(), null::<c_char>()) } != 0 {
+        return Err(take_error());
+    }
+    let mut page_height: c_int = 0;
+    let key = CString::new("page-height").unwrap();
+    let h = if unsafe { vips_image_get_int(image.0, key.as_ptr(), &mut page_height) } == 0 {
+        page_height
+    } else {
+        unsafe { vips_image_get_height(image.0) }
+    };
+    unsafe { vips_error_clear() };
+    Ok((unsafe { vips_image_get_width(image.0) }, h))
+}

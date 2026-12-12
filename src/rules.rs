@@ -251,7 +251,7 @@ pub fn extension(t: &str) -> &'static str {
 // ---------------------------------------------------------------- animated images (not core's test)
 
 /// The number of frames of a GIF, counted from its blocks (no decode), at most `limit`. Core asks ffprobe for
-/// `nb_frames`, which its GIF demuxer does not fill, so core finds no animated GIF; this count does.
+/// `nb_frames` (`isAnimatedImage`); this gives the same answer without a probe.
 pub fn gif_frames(data: &[u8], limit: usize) -> usize {
     if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return 0;

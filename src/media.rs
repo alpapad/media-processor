@@ -878,6 +878,9 @@ fn process_image(r: &ProcessRequest, t: &str, a: &mut Answer, out: &mut Outputs)
 /// the first frame at full size).
 fn process_animated(r: &ProcessRequest, a: &mut Answer, out: &mut Outputs) -> Result<(), Failure> {
     let o = r.image.as_ref().unwrap();
+    if rules::normalize_type(&r.kind_type) == "image/webp" {
+        return process_animated_webp(r, a, out);
+    }
     let probe = ff::probe(&r.input).map_err(|e| failed("DECODE_FAILED", e))?;
     let source_width = probe["video"]["width"].as_u64().unwrap_or(0) as u32;
     let width = if source_width > 0 { o.optimal_width.min(source_width) } else { o.optimal_width };
@@ -920,6 +923,44 @@ fn process_animated(r: &ProcessRequest, a: &mut Answer, out: &mut Outputs) -> Re
             }
             None => nsfw_sample(&r.input, None, n, &rgb, out),
         });
+        nsfw_answer(a, got, n, &rgb, out);
+    }
+    Ok(())
+}
+
+/// An animated WebP, with libvips (FFmpeg cannot decode one). ffprobe gives `nb_frames=N/A` for it, so core's
+/// check does not see the animation; this keeps the animation.
+fn process_animated_webp(r: &ProcessRequest, a: &mut Answer, out: &mut Outputs) -> Result<(), Failure> {
+    let o = r.image.as_ref().unwrap();
+    let optimal = out.file("optimal.webp");
+    let save = format!("Q={},keep=none", r.webp_quality);
+    a.step("animated_webp", || vips::animated_webp(&r.input, &optimal, o.optimal_width as i32, &save))
+        .map_err(|e| failed("DECODE_FAILED", e))?;
+    let thumb = out.file("thumbnail.webp");
+    let (tw, th) = a
+        .step("thumbnail", || {
+            let first = vips::master(&r.input, r.thumbnail_width as i32, false, "srgb")?;
+            vips::encode(&first, &thumb, r.thumbnail_width as i32, &save, false)
+        })
+        .map_err(|e| failed("THUMBNAIL_FAILED", e))?;
+    let mut oi = file_info(&optimal);
+    oi["path"] = json!("optimal.webp");
+    oi["type"] = json!("image/webp");
+    oi["width"] = Value::Null;
+    oi["height"] = Value::Null;
+    a.set("optimal", oi);
+    let mut ti = file_info(&thumb);
+    ti["path"] = json!("thumbnail.webp");
+    ti["type"] = json!("image/webp");
+    ti["width"] = json!(tw);
+    ti["height"] = json!(th);
+    a.set("thumbnail", ti);
+    a.set("path", json!("animated"));
+    if let Some(n) = &r.nsfw {
+        // FFmpeg cannot decode the animation: the thumbnail, as for a photo.
+        let rgb = out.file("nsfw.rgb");
+        ff::set_deadline(Some(r.time_limits.nsfw));
+        let got = a.step("nsfw", || nsfw_decode(&thumb, None, &nsfw_resize(n), 1, n, &rgb, out));
         nsfw_answer(a, got, n, &rgb, out);
     }
     Ok(())

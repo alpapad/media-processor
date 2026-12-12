@@ -329,6 +329,7 @@ fn h264_output(out: &str, crf: u32, preset: &str, threads: u32) -> Output {
         .set_video_codec_opt("color_primaries", "bt709")
         .set_video_codec_opt("color_trc", "bt709")
         .set_video_codec_opt("colorspace", "bt709")
+        .set_video_codec_opt("color_range", "tv")
         .set_pix_fmt("yuv420p")
         .set_format_opt("movflags", "+faststart")
         .disable_auto_copy_metadata()

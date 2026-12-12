@@ -33,10 +33,13 @@ A **fixed rule** of the file formats stays in the service as a constant. Example
 
 ### Time
 
-- `time_limit_seconds` (required) is the wall time for the whole call. When it ends, the server kills the worker
-  and answers `504` (`retryable: true`).
-- Each step also has its own limit (`time_limits` in `process`). A step that is too slow stops, and the answer is
-  `status: "retry"` with `reason: "TIMEOUT"`. The worker then exits, and the server starts a new one.
+- `time_limit_seconds` (required) is the wall time for the whole call, at most `MMP_MAX_TIMEOUT_SECS` (default
+  3600; a larger value is a `400`). When it ends, the server kills the worker and answers `504`
+  (`retryable: true`, `reason: "TIMEOUT"`).
+- In `process`, each FFmpeg step also has its own limit (`time_limits`: `remux`, `transcode`, `thumbnail`, `nsfw`).
+  A step that is too slow stops, and the answer is `status: "retry"` with `reason: "TIMEOUT"`. The worker then
+  exits, and the server starts a new one. The libvips and ImageMagick steps cannot be stopped inside the worker:
+  only `time_limit_seconds` limits them.
 - The CPU limit of a worker (RLIMIT_CPU) is only a backstop: wall time × the number of CPUs + 30 s. It cannot stop
   a job before the wall time ends.
 - **The caller's HTTP timeout must be longer than `time_limit_seconds`.** If the caller stops waiting first and
@@ -56,10 +59,10 @@ HTTP status:
 | Status | When | `retryable` |
 |---|---|---|
 | `200` | The call ran. The result is in the body (`status`), also when the file is refused or failed. | from the body |
-| `400` | The request is not correct (JSON, a missing field, a path outside `MMP_ROOT`). Do not send it again. | false |
-| `503` | No free worker. | true |
-| `504` | `time_limit_seconds` ended; the worker was killed. | true |
-| `500` | The worker died (crash, out of memory, CPU limit) or did not answer. | true |
+| `400` | The request is not correct (JSON, a missing field, a path outside `MMP_ROOT`). `status: "bad_request"`. Do not send it again. | false |
+| `503` | No free worker. `status: "retry"`. | true |
+| `504` | `time_limit_seconds` ended; the worker was killed. `status: "retry"`, `reason: "TIMEOUT"`. | true |
+| `500` | The worker died (crash, out of memory, CPU limit) or did not answer. `status: "retry"`, `reason: "WORKER_DIED"`. The caller's attempt count stops a file that kills a worker each time. | true |
 
 Body of a `200`:
 
@@ -80,8 +83,8 @@ Body of a `200`:
   without a map.
 - `reason`: a short machine name for a failure (for example `NO_VIDEO_TRACK`, `TOO_MANY_PIXELS`, `TIMEOUT`), or null.
 - `message`: text for the logs, never for the end user.
-- Every body also has `elapsed_ms`, `steps` (`name`, `ms`, `mem`), `versions` and `log` (FFmpeg and library
-  warnings).
+- Every body also has `elapsed_ms`, `steps` (`name`, `ms` of each step), `mem` (`peak_rss_kb`, `cpu_ms` of the
+  call), `versions` and `log` (FFmpeg and library warnings).
 
 ## `POST /v1/media/check`
 
@@ -150,7 +153,7 @@ The first check that fails gives the answer (`status: "rejected"`). The order an
 
 ```json
 {
-  "status": "ok", "code": "UPLOAD_SUCCESS", "retryable": false,
+  "status": "ok", "code": "OK", "retryable": false,
   "kind": "image",
   "type": "image/heic",
   "type_mismatch": false,
@@ -173,8 +176,8 @@ The first check that fails gives the answer (`status: "rejected"`). The order an
 - `clean_original`: the file to store as the original, or null. `changed: false` means that the file had no
   metadata to remove; the caller can store the input as it is.
 - `clean_original_code`: why there is no clean original: `CLEAN_NOT_SUPPORTED` (no rule for this type) or
-  `CLEAN_FAILED` (the file could not be read). The upload is still `ok`; the caller stores the input and serves it
-  only when `process` makes the optimal file.
+  `CLEAN_FAILED` (the file could not be read; `clean_original_error` says why). The upload is still `ok`; the caller
+  stores the input and serves it only when `process` makes the optimal file.
 
 ### The clean original
 
@@ -203,11 +206,11 @@ The first check that fails gives the answer (`status: "rejected"`). The order an
   "cover_time_ms": 3000,
   "nsfw": {"frames": 10, "interval_seconds": 3, "size": 224},
   "time_limit_seconds": 2700,
-  "time_limits": {"probe": 15, "remux": 300, "transcode": 1200, "thumbnail": 120,
-                  "image_header": 10, "image_master": 30, "image_encode": 60, "magick": 30, "nsfw": 120},
+  "time_limits": {"remux": 300, "transcode": 1200, "thumbnail": 120, "nsfw": 120},
+  "thumbnail_width": 320,
+  "webp_quality": 80,
   "video": {"crf": 28, "preset": "veryfast", "max_short_side": 1080, "remux_max_bitrate": 8000000},
-  "image": {"optimal_width": 1920, "thumbnail_width": 320, "webp_quality": 80,
-            "max_megapixels": 100, "max_megapixels_jpeg": 256, "magick_max_side": 3840},
+  "image": {"optimal_width": 1920, "max_megapixels": 100, "max_megapixels_jpeg": 256, "magick_max_side": 3840},
   "magick": {"memory_mb": 1024, "map_mb": 1024, "area_mp": 128, "max_side": 20000, "disk_mb": 2048}
 }
 ```
@@ -224,9 +227,11 @@ The first check that fails gives the answer (`status: "rejected"`). The order an
 | `cover_time_ms` | no | The thumbnail time in the output video. |
 | `nsfw` | no | Make NSFW frames: `frames` (at most this many seek frames from a video), `interval_seconds` (the step when the length is not known), `size` (square side). Null = none. |
 | `time_limit_seconds` | yes | The wall time of the call. |
-| `time_limits` | yes | The limit of each step, in seconds. |
+| `time_limits` | yes | The limit of each FFmpeg step, in seconds: `remux` (also the animated WebP), `transcode`, `thumbnail`, `nsfw` (all the NSFW runs together). |
+| `thumbnail_width` | yes | The width of every thumbnail. |
+| `webp_quality` | yes | The quality of every lossy WebP: the photo variants, the animated WebP, the video thumbnail. |
 | `video.*` | yes for a video | CRF, x264 preset, short-side cap (0 = none), the remux bitrate limit. |
-| `image.*` | yes for an image | The widths, the WebP quality (also for the animated WebP and the video thumbnail), the megapixel limits, the ImageMagick resize cap. |
+| `image.*` | yes for an image | The optimal width, the megapixel limits, the ImageMagick resize cap. |
 | `magick.*` | yes for an image | ImageMagick resource limits for this call. |
 
 ### Video path
@@ -247,8 +252,9 @@ The same order as the caller's `MediaOptimizationService.writeOptimalMp4`:
 
 The same order as `MediaOptimizationService.optimizeImage`:
 
-1. GIF or WebP with more than one frame: an animated WebP, `optimal_width` wide (never larger than the source), and a
-   thumbnail from the first frame, `thumbnail_width` wide.
+1. GIF or WebP with more than one frame (core asks ffprobe for `nb_frames`; the service counts the frame blocks of
+   the file, which needs no decode): an animated WebP, `optimal_width` wide (never larger than the source), and a thumbnail from the
+   first frame, `thumbnail_width` wide.
 2. The megapixel limit: `failed`, `reason: "TOO_MANY_PIXELS"`.
 3. An ICC profile with a gamut wider than sRGB: a Display P3 master; else sRGB.
 4. The master with libvips (shrink-on-load, auto-orient); if libvips cannot read the file, ImageMagick (with the
@@ -269,7 +275,7 @@ The same order as `MediaOptimizationService.optimizeImage`:
               "width": 1080, "height": 1920, "duration_seconds": 7.8},
   "thumbnail": {"path": "/data/job/7f3c/out/thumbnail.webp", "type": "image/webp", "bytes": 14210,
                 "width": 320, "height": 568, "frame": "cover"},
-  "nsfw_frames": {"paths": ["/data/job/7f3c/out/nsfw-00.rgb", "..."], "width": 224, "height": 224,
+  "nsfw_frames": {"path": "/data/job/7f3c/out/nsfw.rgb", "count": 11, "width": 224, "height": 224,
                   "format": "rgb24"},
   "nsfw_error": null
 }
@@ -284,7 +290,9 @@ The same order as `MediaOptimizationService.optimizeImage`:
   (`vips` or `magick`).
 - A thumbnail is required: when it fails, the call fails and the optimal is deleted.
 - The NSFW frames are not required: when they fail, `status` stays `ok`, `nsfw_frames` is null and `nsfw_error`
-  says why. Each frame is raw RGB, `size × size × 3` bytes.
+  says why. `nsfw.rgb` holds `count` frames one after the other, each raw RGB, `size × size × 3` bytes (as core's
+  `NsfwFrameExtractor` gives them to the model). A video: up to `frames` seek frames from the optimal MP4, then the
+  thumbnail. An animated GIF: `frames` frames over its length. A still photo: its thumbnail.
 
 ### Status and code
 

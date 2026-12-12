@@ -8,6 +8,7 @@ CI yet (the repository has no remote): all tests run by hand.
 |---|---|---|---|
 | Unit tests (`cargo test`) | Filter strings match core's; square pixels; filter order; PQ curves and reshaping math | The `build` image | in the build |
 | `tests/e2e.sh` | Every op on known media, and the isolation (crash, memory, timeout, busy, caller gone, recycling) | The image, `mmp-cstack` | about 1 min |
+| `tests/media.py` | The media calls (`/v1/media/check`, `/v1/media/process`): each refusal code, the clean originals, the video and image paths, the step time limit, the worker kept for `check` | The image, `mmp-cstack` | about 20 s |
 | `tests/soak.py` | Leaks and crashes: thousands of random requests on random or real media | A running server | 20 min and more |
 | `tests/memory.py` | Peak memory and CPU of each op on each file | A running server, a media folder | about 30 min (550 files, 4 at a time) |
 | `tests/throughput.py` | Jobs per hour at several worker counts | The binary, a media folder, a quiet machine | about 25 min (40 files, 5 levels) |
@@ -35,6 +36,7 @@ release build.
 docker build -t media-processor . && docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media                 # test media, made with the cstack FFmpeg and Alpine's ImageMagick
 tests/e2e.sh media-processor /tmp/media # PORT=18086 by default
+python3 tests/media.py media-processor /tmp/media # PORT=18087 by default
 ```
 
 `make-media.sh` makes small files with known traits: rotation 90, HLG, two audio streams, WMV, corrupted audio
@@ -151,7 +153,8 @@ samples needs about 5 GB for the files and 1–2 GB for the outputs.
 
 | Change | Run |
 |---|---|
-| Any Rust change | `docker build -t media-processor .` (runs the unit tests), then `tests/e2e.sh` |
+| Any Rust change | `docker build -t media-processor .` (runs the unit tests), then `tests/e2e.sh` and `tests/media.py` |
+| The media calls (`src/media.rs`, `src/rules.rs`, `src/clean.rs`) | the above, then check and process on every sample file (the 100-file run of 2026-12-12: 98 `ok`, 2 audio-only MOV files `NO_VIDEO_TRACK`) |
 | Filter strings, colour, scale, crop, pictures (`src/ff.rs`) | the above, then `tests/verify.py` on the samples; compare the failed checks with the last result in [results.md](results.md) |
 | Dolby Vision (`src/dovi.rs`, `src/dovi_shim.c`) | the above, then the profile 5 / profile 8.1 SSIM comparison of [results.md](results.md#dolby-vision-profile-5) |
 | Worker pool, limits, recycling (`src/server.rs`, `src/worker.rs`) | `tests/e2e.sh`, then `tests/soak.py` (at least 2,000 requests, no recycling) |
