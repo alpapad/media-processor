@@ -166,5 +166,5 @@ Write the new numbers into [results.md](results.md) with the date and the commit
 - No test compares the outputs with the core backend's outputs for the same input. The filters are compared as
   strings (unit tests), and the outputs are checked against the source (`verify.py`).
 - Profile 5 has no throughput measurement, and no automatic check (the SSIM comparison is a manual command).
-- The memory test last ran on 15ea7bb, before the profile 5 conversion.
+- The memory test last ran on 7991590, before the profile 5 conversion.
 

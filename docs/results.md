@@ -4,7 +4,7 @@ Each result names the commit of the binary that made it. Machine: one x86_64 dev
 CPUs, other work running at the same time (so wall times are only approximate). The media are the samples of
 `tests/samples/` unless the text says otherwise.
 
-## Soak and leak test, random media (2026-12-07, c626c1d)
+## Soak and leak test, random media (2026-12-07, 08d0628)
 
 7,500 random requests (1 to 3 ops each, 4 at a time) on 164 random files (70 videos in 8 containers and 15 codecs,
 80 images in 15 kinds, 24 damaged copies). 4 workers, no recycling.
@@ -21,10 +21,10 @@ Errors on clean files, all expected or the same as core:
   H.264 (`VideoRemuxPolicy`).
 - Animated WebP as input: FFmpeg cannot decode it (core has the same limit; libvips can read it).
 - `story_mp4` with a crop on a 4:2:2 or 4:4:4 source: core's graph crops to an odd size, and the scale fails. Fixed
-  in 15ea7bb (scale before colour; see [decisions.md](decisions.md)).
+  in 7991590 (scale before colour; see [decisions.md](decisions.md)).
 - One random AV1 file that the encoder made broken (Alpine's dav1d and libaom reject it too).
 
-## Soak test, real samples (2026-12-07, c626c1d)
+## Soak test, real samples (2026-12-07, 08d0628)
 
 2,000 random requests, 4 at a time, on the samples (Kodi, Jellyfin, PhotoPrism): 1,280 s.
 
@@ -32,8 +32,8 @@ Errors on clean files, all expected or the same as core:
 - The 500: an 8K Dolby Vision 8.1 file, `transcode_mp4` to 1080, preset `ultrafast`. x264 could not allocate
   memory under the 3 GB `RLIMIT_AS` (`malloc of size 172470464 failed`), and the worker stopped with SIGSEGV. The
   server answered 500 and started a new worker. The same request again gave a clean error, a SIGSEGV, or a very
-  slow success. After the fix "scale before colour" (15ea7bb), the same request succeeds: 151.5 s, peak RSS
-  1,263 MB, output 1920×1080, 23.6 MB (1 run, 8dcf506).
+  slow success. After the fix "scale before colour" (7991590), the same request succeeds: 151.5 s, peak RSS
+  1,263 MB, output 1920×1080, 23.6 MB (1 run, a0ace0a).
 - 623 ops on clean (not damaged) files had `ok: false`. The groups:
   - inputs with no video stream ("Stream map '0:v:0' matches no streams"; story: "Filter graph parse error");
   - streams that FFmpeg cannot decode ("decode error rate exceeded", "data in the frame is invalid");
@@ -52,8 +52,8 @@ Errors on clean files, all expected or the same as core:
 
 | Binary | Checks | Failed |
 |---|---|---|
-| 7bd8774 (before the fixes) | 939 | 55 |
-| 15ea7bb (square pixels, scale before colour, HDR pictures, no empty outputs) | 961 | 23 |
+| e62a3f6 (before the fixes) | 939 | 55 |
+| 7991590 (square pixels, scale before colour, HDR pictures, no empty outputs) | 961 | 23 |
 
 The 23 failures after the fixes are expected:
 
@@ -72,16 +72,16 @@ Extra sets:
 
 ## Dolby Vision profile 5
 
-2026-12-08, 8dcf506.
+2026-12-08, a0ace0a.
 
 Each clip exists as profile 5 and as profile 8.1 (which has an HDR10 base layer that is correct without the RPU).
 SSIM of the transcoded profile 5 output (`transcode_mp4`, cap 1080) against the profile 8.1 output:
 
 | Clip | Binary | Y | U | V |
 |---|---|---|---|---|
-| PhotoPrism `glass-blowing2-dolby-vision-profile-5-frag.mp4` | 15ea7bb (no conversion) | 0.951 | 0.854 | 0.943 |
-| the same | 8dcf506 | 0.982 | 0.985 | 0.986 |
-| Jellyfin `Test_Jellyfin_1080p_DV_P5.mp4` (1920×1080, 30 s) | 8dcf506 | 0.995 | 0.995 | 0.993 |
+| PhotoPrism `glass-blowing2-dolby-vision-profile-5-frag.mp4` | 7991590 (no conversion) | 0.951 | 0.854 | 0.943 |
+| the same | a0ace0a | 0.982 | 0.985 | 0.986 |
+| Jellyfin `Test_Jellyfin_1080p_DV_P5.mp4` (1920×1080, 30 s) | a0ace0a | 0.995 | 0.995 | 0.993 |
 
 Cost, Jellyfin 1080p clip, 30 s: profile 5 149.4 s wall and 373 s CPU; the same clip as profile 8.1 41.8 s wall
 and 171 s CPU. So the conversion adds about 3.6 s of wall time and 6.7 s of CPU for each second of 1080p video.
@@ -90,10 +90,10 @@ Peak RSS was the same (426 and 428 MB).
 These numbers come from single commands in the session (the ffmpeg `ssim` filter in the `mmp-cstack` image). No
 result file was kept, only the output videos and pictures.
 
-## Memory (2026-12-08, 15ea7bb)
+## Memory (2026-12-08, 7991590)
 
 `tests/memory.py`, 4 at a time, one op for each request, 4 workers, no recycling, `RLIMIT_AS` 3 GB. The binary has no
-profile 5 conversion (that came in 8dcf506), so profile 5 files took the normal HDR path here.
+profile 5 conversion (that came in a0ace0a), so profile 5 files took the normal HDR path here.
 
 3,802 ops on 550 files in 1,879 s. **All 3,802 answers were HTTP 200: no worker crashed.**
 
@@ -172,7 +172,7 @@ not have (JPEG 2000, some BMP, AVIF sequences: 46 for each image op), and remux 
 
 ## Throughput
 
-2026-12-08, 8dcf506, `tests/throughput.py`. The test started when the 1-minute load was 0.6. Machine: 16 logical
+2026-12-08, a0ace0a, `tests/throughput.py`. The test started when the 1-minute load was 0.6. Machine: 16 logical
 CPUs. 40 videos chosen over the sizes from 49 candidates (720p to 4K, 5 to 120 s, decodable, no profile 5): 29 up
 to 1080p, 11 above; 14.5 min of video, 1.55 GB. Each job: `transcode_mp4`, short side capped at 1080 (core's upload
 path), with audio.

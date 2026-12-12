@@ -5,7 +5,7 @@
 media-processor is an HTTP service that does the media work of the core backend: probe, transcode to MP4,
 story video, remux, video thumbnails, animated WebP, image thumbnails and image normalization.
 
-the core backend does this work today with external programs (`ffmpeg`, `ffprobe`, `vips`, `vipsheader`, `magick`),
+The core backend does this work today with external programs (`ffmpeg`, `ffprobe`, `vips`, `vipsheader`, `magick`),
 one process for each command. This service does the same work with the libraries linked into **one static
 executable**:
 

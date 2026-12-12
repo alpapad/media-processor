@@ -25,7 +25,7 @@ Each claim about core or about the service has a tag:
   versions are fixed at build time.
 - **One copy of each C library.** The Dockerfile builds all C libraries into one prefix, so FFmpeg, libvips and
   ImageMagick share one zlib, one libwebp, one dav1d (no duplicate symbols).
-- **A pool of long-lived workers** (c626c1d). The first version (d04b1a7) ran a new process for each request. A pool
+- **A pool of long-lived workers** (08d0628). The first version (d40bccf) ran a new process for each request. A pool
   starts the libraries once for each worker; recycling (job count, RSS) limits the effect of a leak. A worker is
   a separate process, so a crash or an out-of-memory ends only that worker.
 - **No queue.** The server answers 503 when all workers are busy. The queue is the caller's (or the load
@@ -35,7 +35,7 @@ Each claim about core or about the service has a tag:
 - **ez-ffmpeg for the FFmpeg pipeline, pinned to 0.20.0.** It runs FFmpeg's own `ffmpeg` pipeline code (auto-rotate,
   audio framing, timestamps, faststart), so the behaviour is the CLI's. It is 0.x with breaking minor releases, so
   it is pinned, and only `src/ff.rs` and `src/dovi.rs` use it.
-- **Dolby Vision profile 5 on the CPU, in the service** (8dcf506). The options were: drop profile 5; Vulkan
+- **Dolby Vision profile 5 on the CPU, in the service** (a0ace0a). The options were: drop profile 5; Vulkan
   (`vf_libplacebo`, needs a GPU); jellyfin-ffmpeg's `tonemapx` filter (a CPU path, but patches to FFmpeg, so a
   fork of FFmpeg to maintain); or a port of libplacebo's math as a frame filter. The port is in two small files and
   the build keeps upstream FFmpeg. Upstream FFmpeg has no CPU path up to 2026-12-07, and its new swscale path
@@ -45,7 +45,7 @@ Each claim about core or about the service has a tag:
 
 ## Differences from core
 
-All on purpose. Found with `tests/verify.py` (2026-12-08, 15ea7bb, except where the text says otherwise).
+All on purpose. Found with `tests/verify.py` (2026-12-08, 7991590, except where the text says otherwise).
 
 | Difference | Why | Tag |
 |---|---|---|
@@ -55,7 +55,7 @@ All on purpose. Found with `tests/verify.py` (2026-12-08, 15ea7bb, except where 
 | **No empty outputs.** transcode, story and remux fail when the output has no video stream. | Before, remux of an init segment gave `ok` and an empty MP4. | measured |
 | **Decoder threads** are `MMP_WORKER_THREADS`, not FFmpeg's "auto" (cores + 1). | A predictable CPU use for each job. | measured (thread count) |
 | **x264 threads** are `MMP_WORKER_THREADS`. core's x264 uses all CPUs of the host. | The same. | inferred for core |
-| **Dolby Vision profile 5** is converted (8dcf506). core gives purple and green colours. | | measured |
+| **Dolby Vision profile 5** is converted (a0ace0a). core gives purple and green colours. | | measured |
 | **Logs** are in `log`, never in the result. | core's `probeDimensionsAndRotation` parses stdout, which can contain warnings. | inferred for core |
 
 The same as core (tested): no metadata in the outputs (no GPS, title, chapter or stream tags; core's
@@ -67,7 +67,7 @@ each op.
 | Gap | Effect | Tag | Possible fix |
 |---|---|---|---|
 | **CPU budget is too small for long jobs.** `RLIMIT_CPU` = time limit × `MMP_WORKER_THREADS` + 30 s, but one job uses about 4.3 cores at 2 threads. | A long 4K transcode can stop with SIGXCPU (500) after about 9.5 min, before its 20 min time limit. | measured cores (4.3 on a 4K HLG transcode, 2.9 on an 8K one, at 2 threads); the SIGXCPU itself not tested | Multiply by the number of stages (for example × 3 × threads), or only use the wall-time limit. |
-| **8K at full size needs more than 3 GB.** | `transcode_mp4` with no cap and `first_frame` of 8K HDR fail with "Memory allocation error" (a clean error, HTTP 200). `video_thumbnail` of 8K works at 2.9 GB, close to the limit. Before 15ea7bb, x264 could also crash (SIGSEGV, HTTP 500). | measured | Scale before the tonemap for pictures; cap the size of full-size outputs; or a larger `MMP_WORKER_MEMORY_MB` for fewer workers. |
+| **8K at full size needs more than 3 GB.** | `transcode_mp4` with no cap and `first_frame` of 8K HDR fail with "Memory allocation error" (a clean error, HTTP 200). `video_thumbnail` of 8K works at 2.9 GB, close to the limit. Before 7991590, x264 could also crash (SIGSEGV, HTTP 500). | measured | Scale before the tonemap for pictures; cap the size of full-size outputs; or a larger `MMP_WORKER_MEMORY_MB` for fewer workers. |
 | **Profile 5 is slow.** About 3.6 s of wall time and 6.7 s of CPU more for each second of 1080p video. | A 1080p profile 5 video longer than about 3 min stops at the CPU budget (500), and one longer than about 4 min at the time limit (inferred). | measured cost; inferred limit | A 3D lookup table for each scene (the RPU changes rarely). |
 | **Profile 5 edge cases.** No configuration record, not `yuv420p10le`, RPU with no display-management metadata. | Wrong colours, with a warning (see [architecture.md](architecture.md#dolby-vision-profile-5)). | inferred | |
 | **`magick_normalize` gives ImageMagick the raw path.** core's `MagickRunner` reads the magic bytes and sets the coder first (for example `heic:` for HEIC with a generic `ftyp` brand). | Some HEIC files that core reads can fail here. | inferred | Port core's magic-byte check. |
