@@ -439,10 +439,16 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
     Ok(json!({ "canvas": frame, "filter_complex": graph }))
 }
 
+/// The MP4 muxer writes the Dolby Vision configuration record (dvcC/dvvC) of a copied stream only at this
+/// compliance level. Without the record, a copied profile 5 stream is no longer known as Dolby Vision, and its
+/// colours are wrong (IPT shown as YUV).
+const KEEP_DOVI_STRICT: &str = "unofficial";
+
 pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, channels: Option<u32>) -> Result<Value, String> {
     let mut o = Output::from(out)
         .add_stream_map_with_copy("0:v:0")
         .set_format_opt("movflags", "+faststart")
+        .set_format_opt("strict", KEEP_DOVI_STRICT)
         .disable_auto_copy_metadata();
     if let Some(a) = audio {
         let spec = format!("0:{a}");
@@ -571,7 +577,7 @@ pub fn raw_frames(input: &str, seek_s: Option<f64>, filter: &str, max_frames: u3
 /// and no data, subtitle or attachment streams (an iPhone keeps a location track in a data stream). The display
 /// matrix (rotation) is side data of the stream, so it stays.
 pub fn clean_video(input: &str, out: &str, probe: &Value) -> Result<Value, String> {
-    let mut o = Output::from(out).disable_auto_copy_metadata();
+    let mut o = Output::from(out).disable_auto_copy_metadata().set_format_opt("strict", KEEP_DOVI_STRICT);
     let mut kept = Vec::new();
     for s in probe["streams"].as_array().into_iter().flatten() {
         if matches!(s["type"].as_str(), Some("video" | "audio")) {
