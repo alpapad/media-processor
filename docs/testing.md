@@ -1,12 +1,16 @@
 # Tests
 
+How we test media-processor: what each test checks, how to run it, and what a change needs. There is no
+CI yet (the repository has no remote): all tests run by hand.
+
+
 | Test | What it shows | Needs | Time |
 |---|---|---|---|
 | Unit tests (`cargo test`) | Filter strings match core's; square pixels; filter order; PQ curves and reshaping math | The `build` image | in the build |
 | `tests/e2e.sh` | Every op on known media, and the isolation (crash, memory, timeout, busy, caller gone, recycling) | The image, `mmp-cstack` | about 1 min |
 | `tests/soak.py` | Leaks and crashes: thousands of random requests on random or real media | A running server | 20 min and more |
 | `tests/memory.py` | Peak memory and CPU of each op on each file | A running server, a media folder | about 30 min (550 files, 4 at a time) |
-| `tests/throughput.py` | Jobs per hour at several worker counts | The binary, a media folder, a quiet machine | about 1 h |
+| `tests/throughput.py` | Jobs per hour at several worker counts | The binary, a media folder, a quiet machine | about 25 min (40 files, 5 levels) |
 | `tests/verify.py` | Output quality on the most difficult files | A running server, `mmp-cstack` | 10–20 min |
 
 All Python test scripts use only the Python standard library. Run them with `python3 -I` when the media are
@@ -140,3 +144,27 @@ The overlay PNG for the story op goes in `<media>/overlay/` (kind `png-alpha` in
 
 Disk use: keep the media outside the repo. The tests delete their outputs, except `verify.py`. A full run of the
 samples needs about 5 GB for the files and 1–2 GB for the outputs.
+
+## What a change needs
+
+| Change | Run |
+|---|---|
+| Any Rust change | `docker build -t media-processor .` (runs the unit tests), then `tests/e2e.sh` |
+| Filter strings, colour, scale, crop, pictures (`src/ff.rs`) | the above, then `tests/verify.py` on the samples; compare the failed checks with the last result in [results.md](results.md) |
+| Dolby Vision (`src/dovi.rs`, `src/dovi_shim.c`) | the above, then the profile 5 / profile 8.1 SSIM comparison of [results.md](results.md#dolby-vision-profile-5) |
+| Worker pool, limits, recycling (`src/server.rs`, `src/worker.rs`) | `tests/e2e.sh`, then `tests/soak.py` (at least 2,000 requests, no recycling) |
+| A library version (Dockerfile) | everything above, then `tests/memory.py`; update [build.md](build.md) and [results.md](results.md) |
+| Before pod sizing | `tests/throughput.py` on the production node type |
+
+Write the new numbers into [results.md](results.md) with the date and the commit of the binary.
+
+## Gaps
+
+- No CI: nothing runs on its own.
+- `tests/e2e.sh` uses small generated files. The real-world checks (`verify.py`, `memory.py`, the soak on samples)
+  need the sample media, which are not in the repository (about 5 GB to download).
+- No test compares the outputs with the core backend's outputs for the same input. The filters are compared as
+  strings (unit tests), and the outputs are checked against the source (`verify.py`).
+- Profile 5 has no throughput measurement, and no automatic check (the SSIM comparison is a manual command).
+- The memory test last ran on 15ea7bb, before the profile 5 conversion.
+
