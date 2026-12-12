@@ -324,11 +324,13 @@ Example of a failed op (`audio_stream` names a stream that does not exist):
 |---|---|---|
 | 200 | The job ran. | Check `ok` and each `results[].ok`. |
 | 400 | Bad JSON, an unknown field, a bad or missing path, a path outside `MMP_ROOT`, 0 or more than 16 ops, a duplicate output. `error` says what. | Fix the request. Do not retry. |
-| 500 | The worker died: a crash, out of memory (often SIGSEGV or SIGABRT), or the CPU-time limit (SIGXCPU). `error` names the signal; `log` has the last lines of the worker's error output. | The input is probably too big or damaged. Retry at most once. |
+| 500 | The worker died: a crash, out of memory (often SIGSEGV or SIGABRT), or the CPU-time limit (SIGXCPU; a backstop at the time limit × the CPUs + 30 s). `error` names the signal; `log` has the last lines of the worker's error output. | The input is probably too big or damaged. Retry at most once. |
 | 503 | All workers are busy. Header `Retry-After: 1`. | Retry after a short wait (with backoff), or send to another replica. |
 | 504 | The job went past its time limit, and the worker was killed. | Do not retry the same job without a change (it will time out again). |
 
-The 500 and 504 bodies have `"ok": false`, `error`, `pid` and `elapsed_ms`, and no `results`. Outputs of ops that
+The 500 and 504 bodies have `"ok": false`, `error`, `pid` and `elapsed_ms`, and no `results`. Every non-200 body
+also has `status` (`bad_request` for a 400, `retry` for the others) and `retryable`; a 500 has `reason:
+"WORKER_DIED"` and a 504 `reason: "TIMEOUT"`. Outputs of ops that
 completed before the failure stay on disk; the temporary file of the op that was running is removed.
 
 ---
@@ -467,9 +469,6 @@ echo '{"input":"/data/a.mp4","ops":[{"op":"probe"}]}' \
 ## Limits and known problems
 
 - **No authentication**, and files only by path (no HTTP upload or download, no presigned URLs).
-- **Long jobs can stop early.** The CPU-time limit of a job is its time limit × `MMP_WORKER_THREADS` + 30 s, but a
-  job uses more cores than that. A long 4K transcode can stop with a 500 after about 10 minutes, before its
-  20-minute limit.
 - **8K at full size** (transcode with no `max_short_side`, `first_frame`) of HDR sources needs more than 3 GB and fails
   with a memory error. A transcode to 1080 of the same files works.
 - **Dolby Vision profile 5 is slow**: about 5 × the video length for 1080p. A 1080p profile 5 video longer than about

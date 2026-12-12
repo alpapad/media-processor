@@ -218,7 +218,7 @@ The first check that fails gives the answer (`status: "rejected"`). The order an
 | Field | Required | Meaning |
 |---|---|---|
 | `input` | yes | The original (the clean original when there is one). |
-| `type` | yes | The `type` from `check`. It chooses image or video; GIF and WebP can be animated. |
+| `type` | yes | The `type` from `check`. It chooses image or video; GIF and WebP can be animated. The service does not read the type from the file again: send the `type` that `check` gave. |
 | `output_dir` | yes | Where the outputs go. |
 | `overlay` | no | The story overlay PNG. With an overlay or a `story_crop`, the video goes to the story canvas. |
 | `crop` | no | A feed post crop (fractions). Forces a transcode at the video's own size. |
@@ -304,7 +304,11 @@ The same order as `MediaOptimizationService.optimizeImage`:
 | libvips and ImageMagick cannot decode | `failed` | `OPTIMIZATION_FAILED` | `DECODE_FAILED` |
 | FFmpeg failed (not a timeout) | `failed` | `OPTIMIZATION_FAILED` | `FFMPEG_FAILED` |
 | No thumbnail | `failed` | `OPTIMIZATION_FAILED` | `THUMBNAIL_FAILED` |
+| libvips cannot encode the WebP | `failed` | `OPTIMIZATION_FAILED` | `ENCODE_FAILED` |
+| The outputs cannot be renamed into `output_dir` | `failed` | `OPTIMIZATION_FAILED` | `OUTPUT_FAILED` |
 | The probe cannot read the file | `retry` | `OPTIMIZATION_TRANSIENT_FAILURE` | `PROBE_FAILED` |
 | A step was too slow | `retry` | `OPTIMIZATION_TRANSIENT_FAILURE` | `TIMEOUT` |
 
 The caller keeps its own attempt count. A `retry` after the last attempt is a failure for the caller.
+
+A `400`, `500`, `503` or `504` has no `code`: use its `status` and `retryable` (see [Answer](#answer)).

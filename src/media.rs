@@ -932,9 +932,16 @@ fn process_animated(r: &ProcessRequest, a: &mut Answer, out: &mut Outputs) -> Re
 /// check does not see the animation; this keeps the animation.
 fn process_animated_webp(r: &ProcessRequest, a: &mut Answer, out: &mut Outputs) -> Result<(), Failure> {
     let o = r.image.as_ref().unwrap();
+    // libvips decodes every frame into one tall image: the caller's megapixel limit covers all the frames.
+    let frames = std::fs::read(&r.input).map(|d| rules::webp_frames(&d, usize::MAX)).unwrap_or(0) as i64;
+    let s = vips::info(&r.input).map_err(|e| failed("DECODE_FAILED", e))?;
+    if let Some(m) = too_many_pixels("image/webp", s.width as i64, s.height as i64 * frames.max(1), o.max_megapixels, o.max_megapixels_jpeg) {
+        return Err(failed("TOO_MANY_PIXELS", format!("{frames} frames: {m}")));
+    }
     let optimal = out.file("optimal.webp");
     let save = format!("Q={},keep=none", r.webp_quality);
-    a.step("animated_webp", || vips::animated_webp(&r.input, &optimal, o.optimal_width as i32, &save))
+    let (ow, oh) = a
+        .step("animated_webp", || vips::animated_webp(&r.input, &optimal, o.optimal_width as i32, &save))
         .map_err(|e| failed("DECODE_FAILED", e))?;
     let thumb = out.file("thumbnail.webp");
     let (tw, th) = a
@@ -946,8 +953,8 @@ fn process_animated_webp(r: &ProcessRequest, a: &mut Answer, out: &mut Outputs) 
     let mut oi = file_info(&optimal);
     oi["path"] = json!("optimal.webp");
     oi["type"] = json!("image/webp");
-    oi["width"] = Value::Null;
-    oi["height"] = Value::Null;
+    oi["width"] = json!(ow);
+    oi["height"] = json!(oh);
     a.set("optimal", oi);
     let mut ti = file_info(&thumb);
     ti["path"] = json!("thumbnail.webp");

@@ -122,6 +122,19 @@ def riff_chunks(path):
     return found
 
 
+def webp_timing(path):
+    """The loop count (ANIM) and the duration of each frame (ANMF) of an animated WebP."""
+    d, i, loop, durations = open(path, "rb").read(), 12, None, []
+    while i + 8 <= len(d):
+        n = struct.unpack("<I", d[i + 4:i + 8])[0]
+        if d[i:i + 4] == b"ANIM":
+            loop = struct.unpack("<H", d[i + 12:i + 14])[0]
+        elif d[i:i + 4] == b"ANMF":
+            durations.append(int.from_bytes(d[i + 20:i + 23], "little"))
+        i += 8 + n + (n & 1)
+    return loop, durations
+
+
 def test(name, fn):
     t = time.time()
     try:
@@ -244,8 +257,14 @@ def t_animated():
     frames = riff_chunks(host(d["optimal"]["path"])).count("ANMF")
     # The animated WebP as input: FFmpeg cannot decode it, libvips makes it.
     s2, d2 = process_call("webp-anim", "/data/out/gif/optimal.webp", "image/webp")
-    frames2 = riff_chunks(host(d2["optimal"]["path"])).count("ANMF") if s2 == 200 and d2["status"] == "ok" else 0
-    return frames > 1 and frames2 == frames, (frames, frames2, d2.get("status"), d2.get("message"))
+    if not (s2 == 200 and d2["status"] == "ok"):
+        return False, d2
+    before, after = webp_timing(host(d["optimal"]["path"])), webp_timing(host(d2["optimal"]["path"]))
+    # Too many pixels for all the frames together.
+    image = dict(PROCESS["image"], max_megapixels=1)
+    s3, d3 = process_call("webp-big", "/data/out/gif/optimal.webp", "image/webp", image=image)
+    return frames > 1 and before == after and d2["optimal"]["width"] > 0 and \
+        (d3.get("status"), d3.get("reason")) == ("failed", "TOO_MANY_PIXELS"), (frames, before, after, d2["optimal"], d3.get("reason"), d3.get("message"))
 
 
 def t_magick():
@@ -321,7 +340,7 @@ def main():
     test("process: PNG with alpha is lossless", t_png_alpha)
     test("process: CMYK JPEG", t_cmyk)
     test("process: HEIC", t_heic)
-    test("process: animated GIF, then animated WebP", t_animated)
+    test("process: animated GIF, then animated WebP (timing, pixel limit)", t_animated)
     test("process: ImageMagick fallback (BMP)", t_magick)
     test("process: audio only is NO_VIDEO_TRACK", t_no_video)
     test("process: step time limit (retry, TIMEOUT)", t_timeout)

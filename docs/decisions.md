@@ -85,12 +85,13 @@ These **fixed rules** stay in the service as constants, ported from core:
 
 | Difference | Why | Tag |
 |---|---|---|
-| The type comes from the bytes of the file (`declared_type` is only a hint). | A wrong extension or MIME type cannot choose the decoder. | tested (100 files) |
+| `check` takes the type from the bytes of the file (`declared_type` is only a hint). `process` trusts its `type` field (the type that `check` gave): it does not sniff again. | A wrong extension or MIME type cannot choose the decoder at upload. A wrong `type` in `process` can: a PNG sent as `video/mp4` gives a one-frame MP4. | tested (100 files; the PNG as `video/mp4` case) |
 | Animated GIF: the frames are counted from the blocks of the file. core asks ffprobe for `nb_frames`. | The same answer without a probe. | tested (4 GIFs) |
 | Animated WebP: libvips makes the animated WebP (FFmpeg cannot decode one), and the NSFW frame is the thumbnail. ffprobe gives `nb_frames=N/A` for it, so core does not find the animation. | The animation stays. | measured (ffprobe); what core then outputs is inferred |
 | An animated WebP is never larger than the source, and its thumbnail is `thumbnail_width` wide. | No upscale. | |
+| Animated WebP: width × height × frames must be within `max_megapixels`, else `TOO_MANY_PIXELS`. | libvips holds all the frames as one image. | |
 | The flatten colour is the opaque white of the band format (255 for 8 bits, 65535 for 16 bits). core uses 255. | For a 16-bit image, 255 is almost black. | inferred |
-| Greyscale (4:0:0) video: the colour filter uses `iall=bt709`. | With core's filter, transcode and story fail ("Invalid argument provided to filter graph processing") on `gray`, `gray10le` and `gray12le` sources. | measured with core's filter in this service (3 quick-brown-fox files); inferred for core |
+| Greyscale (4:0:0) video: the colour filter uses `iall=bt709`. | With core's filter, transcode and story fail ("Invalid argument provided to filter graph processing") on `gray`, `gray10le` and `gray12le` sources. | measured with core's filter in this service (3 quick-brown-fox files); fixed: 8-bit and 10-bit tested, 12-bit not run again; inferred for core |
 | A full-range source (`yuvj420p`, `pc` range) gives a limited-range `yuv420p` output. | With core's filter the output was `yuvj420p` (full range). Players that expect TV range show it with wrong levels. | measured (hevc_4k50P, MVI_1724: now `yuv420p`, `tv`, the same luma levels as the source) |
 | The optimal WebP of a wide-gamut photo keeps its ICC profile with libvips `keep=icc`. core embeds the profile itself (`WebpIcc`). | The same result, less code. | tested (HEIC: ICCP chunk present) |
 | The megapixel limit is also checked at upload (`TOO_MANY_PIXELS`). | The upload is refused at once, not later in the job. | |

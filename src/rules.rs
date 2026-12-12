@@ -301,25 +301,27 @@ pub fn gif_frames(data: &[u8], limit: usize) -> usize {
 
 /// A WebP with the animation flag and at least two ANMF chunks.
 pub fn webp_animated(data: &[u8]) -> bool {
+    webp_frames(data, 2) > 1
+}
+
+/// The number of ANMF frames of an animated WebP (VP8X with the animation flag), at most `limit`; 0 otherwise.
+pub fn webp_frames(data: &[u8], limit: usize) -> usize {
     if data.len() < 30 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" || &data[12..16] != b"VP8X" {
-        return false;
+        return 0;
     }
     if data[20] & 0x02 == 0 {
-        return false;
+        return 0;
     }
     let mut frames = 0;
     let mut i = 12;
-    while i + 8 <= data.len() {
+    while i + 8 <= data.len() && frames < limit {
         let size = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()) as usize;
         if &data[i..i + 4] == b"ANMF" {
             frames += 1;
-            if frames > 1 {
-                return true;
-            }
         }
         i = i.saturating_add(8).saturating_add(size).saturating_add(size & 1);
     }
-    false
+    frames
 }
 
 // ---------------------------------------------------------------- remux (core's VideoRemuxPolicy)

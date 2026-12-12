@@ -331,7 +331,8 @@ pub fn clean_reencode(input: &str, output: &str, quality: u32) -> Result<(i32, i
 }
 
 /// An animated WebP: every frame (`n=-1`), at most `width` wide (never larger), saved as an animated WebP with
-/// `save` options. Streamed: no frame list in memory. FFmpeg has no animated WebP decoder, so this is libvips.
+/// `save` options. libvips holds the frames of the source as one tall image (width × height × frames), so the
+/// caller's megapixel limits must also cover the frames. FFmpeg has no animated WebP decoder, so this is libvips.
 pub fn animated_webp(input: &str, output: &str, width: i32, save: &str) -> Result<(i32, i32), String> {
     let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
     let target = CString::new(format!("{output}[{save}]")).map_err(|_| "output has a zero byte")?;

@@ -392,7 +392,7 @@ async fn run_on_worker(st: &AppState, request: Work, timeout: std::time::Duratio
             return reply(
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "ok": false, "pid": pid, "elapsed_ms": elapsed_ms, "status": "retry", "retryable": true,
-                        "code": "OPTIMIZATION_TRANSIENT_FAILURE", "reason": "TIMEOUT",
+                        "reason": "TIMEOUT",
                         "error": format!("timeout after {} s; the worker was killed", timeout.as_secs()) }),
             );
         }
@@ -416,7 +416,7 @@ async fn run_on_worker(st: &AppState, request: Work, timeout: std::time::Duratio
         return reply(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "pid": pid, "elapsed_ms": elapsed_ms, "status": "retry", "retryable": true,
-                    "code": "OPTIMIZATION_TRANSIENT_FAILURE", "reason": "WORKER_DIED", "error": error,
+                    "reason": "WORKER_DIED", "error": error,
                     "log": take_tail(&w) }),
         );
     };
