@@ -70,6 +70,25 @@ Extra sets:
   checks. The
   red and green colours are correct.
 
+## ByteDance HEVC demo files (2026-12-12)
+
+The 59 files of `tests/samples/urls-bytedance.json` (9.95 GB: 2K to 8K, 8 to 12 bit, 4:0:0 to 4:4:4, HDR10, HLG,
+Dolby Vision profiles 5 and 8.1, DJI and Bilibili files). One file at a time: download, `tests/verify.py`, delete
+when every check passes. Binary: the source of 14b8c43, 2 workers. Murideo files are not in the list.
+
+Result: **50 of 59 files pass every check.** The 9 failures:
+
+| Files | Failed check | Cause | Status |
+|---|---|---|---|
+| 3 quick-brown-fox 4:0:0 files (8, 10, 12 bit) | transcode and story do not run ("Invalid argument provided to filter graph processing") | core's colour filter has no input matrix for grey frames | Fixed on the `single-call` branch (`iall=bt709`); 8, 10 and 12 bit tested, the output stays grey |
+| `hevc_4k50P.mp4` (`yuv422p10le`, full range) | the output is `yuvj420p` | the full range went through to the output | Fixed on `single-call`: `yuv420p`, TV range, the same luma levels |
+| 2 Dolby Vision profile 5 files (4K30P, 4K60P) | transcode and story stopped by SIGXCPU | the CPU limit was the time limit × `MMP_WORKER_THREADS` + 30 s | On `single-call` the CPU limit is the wall time × the CPUs + 30 s. The 4K60P file (178 s) now stops at the 1200 s transcode limit (`retry`, `TIMEOUT`); a 10 s trim of it takes 90 s and 229 s of CPU, with correct colours |
+| `hevc_2K24P_rext_10bit_444_yuv444p10le_1.mp4`, `hevc_4k24P_main10_hdr10_3.mp4`, `hevc_4k60P_main10_pq10.mp4` | transcode SSIM Y 0.866, 0.880, 0.896 (limit 0.90) | the content: a plain `ffmpeg` command with the same filters and settings (CRF 23, `veryfast`) gives 0.866, 0.880, 0.897. The 4:4:4 file reaches only 0.876 at CRF 18 (heavy grain) | Not a defect. The 0.90 limit is too strict for these sources |
+
+Found after the run, on `single-call`: the video clean original (a stream copy) lost the Dolby Vision configuration
+record, so `process` did not convert profile 5 and the colours were purple and green. Fixed (17295e0): the MP4
+muxer writes the record only with `strict=unofficial`.
+
 ## Dolby Vision profile 5
 
 2026-12-08, a0ace0a.
