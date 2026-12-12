@@ -1,5 +1,5 @@
 //! The fixed rules of the file formats, ported from core: the crop, the trim, the overlay header, the remux rules,
-//! the allowlist type names, the ICC gamut test, the WebP ICC embed and the type sniff. No library runs here: these
+//! the allowlist type names, the ICC gamut test and the type sniff. No library runs here: these
 //! functions read bytes and numbers only, so they are safe on any upload. The limits are not here: the caller sends
 //! them in each request.
 
@@ -494,59 +494,6 @@ fn icc_wider(icc: &[u8]) -> Option<bool> {
     Some(!all_inside)
 }
 
-// ---------------------------------------------------------------- WebP ICC (core's WebpIcc)
-
-fn chunk(four_cc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut c = Vec::with_capacity(8 + payload.len() + 1);
-    c.extend_from_slice(four_cc);
-    c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    c.extend_from_slice(payload);
-    if payload.len() % 2 == 1 {
-        c.push(0);
-    }
-    c
-}
-
-fn vp8x(flags: u8, width: u32, height: u32) -> Vec<u8> {
-    let mut p = vec![flags, 0, 0, 0];
-    p.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
-    p.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
-    chunk(b"VP8X", &p)
-}
-
-/// Adds an ICC profile to a WebP without one, in libwebp's extended layout: VP8X, ICCP, then the other chunks.
-pub fn webp_embed_icc(webp: &[u8], icc: &[u8]) -> Result<Vec<u8>, String> {
-    const FLAG_ICC: u8 = 0x20;
-    const FLAG_ALPHA: u8 = 0x10;
-    let payload = 20;
-    if webp.len() < payload + 10 || &webp[0..4] != b"RIFF" || &webp[8..12] != b"WEBP" {
-        return Err("not a WebP file".into());
-    }
-    let le16 = |at: usize| u16::from_le_bytes([webp[at], webp[at + 1]]) as u32;
-    let (head, rest) = match &webp[12..16] {
-        b"VP8X" => {
-            if webp[payload] & FLAG_ICC != 0 {
-                return Err("the WebP already has an ICC profile".into());
-            }
-            let mut h = webp[12..payload + 10].to_vec();
-            h[8] |= FLAG_ICC;
-            (h, payload + 10)
-        }
-        b"VP8 " => (vp8x(FLAG_ICC, le16(payload + 6) & 0x3FFF, le16(payload + 8) & 0x3FFF), 12),
-        b"VP8L" => {
-            let bits = u32::from_le_bytes(webp[payload + 1..payload + 5].try_into().unwrap());
-            let flags = FLAG_ICC | if bits & (1 << 28) != 0 { FLAG_ALPHA } else { 0 };
-            (vp8x(flags, (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1), 12)
-        }
-        other => return Err(format!("unexpected first WebP chunk {:?}", String::from_utf8_lossy(other))),
-    };
-    let mut body = b"WEBP".to_vec();
-    body.extend_from_slice(&head);
-    body.extend_from_slice(&chunk(b"ICCP", icc));
-    body.extend_from_slice(&webp[rest..]);
-    Ok(chunk(b"RIFF", &body))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,39 +705,5 @@ mod tests {
         let mut truncated = icc_with(&p3, b"RGB ");
         truncated.truncate(150);
         assert!(!icc_wider_than_srgb(&truncated));
-    }
-
-    /// core's WebpIccTest: lossy and lossless get a VP8X with the ICC flag and the size; VP8X gets the flag.
-    #[test]
-    fn webp_icc_matches_core() {
-        // VP8: 3-byte frame tag, start code 9D 01 2A, then 14-bit width and height (little-endian)
-        let mut vp8 = vec![0, 0, 0, 0x9D, 0x01, 0x2A];
-        vp8.extend_from_slice(&640u16.to_le_bytes());
-        vp8.extend_from_slice(&480u16.to_le_bytes());
-        let mut riff = b"WEBP".to_vec();
-        riff.extend_from_slice(&chunk(b"VP8 ", &vp8));
-        let lossy = chunk(b"RIFF", &riff);
-        let icc = vec![7u8; 5];
-        let out = webp_embed_icc(&lossy, &icc).unwrap();
-        assert_eq!(&out[12..16], b"VP8X");
-        assert_eq!(out[20], 0x20);
-        assert_eq!(&out[24..27], &[0x7F, 0x02, 0x00]); // 639
-        assert_eq!(&out[27..30], &[0xDF, 0x01, 0x00]); // 479
-        assert_eq!(&out[30..34], b"ICCP");
-        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize, out.len() - 8);
-        assert!(webp_embed_icc(&out, &icc).is_err());
-
-        // VP8L with the alpha bit: 0x2F, then 14-bit width-1, 14-bit height-1, alpha bit 28
-        let bits: u32 = 99 | (49 << 14) | (1 << 28);
-        let mut vp8l = vec![0x2F];
-        vp8l.extend_from_slice(&bits.to_le_bytes());
-        vp8l.extend_from_slice(&[0; 5]);
-        let mut riff = b"WEBP".to_vec();
-        riff.extend_from_slice(&chunk(b"VP8L", &vp8l));
-        let out = webp_embed_icc(&chunk(b"RIFF", &riff), &icc).unwrap();
-        assert_eq!(out[20], 0x30);
-        assert_eq!(&out[24..27], &[99, 0, 0]);
-        assert_eq!(&out[27..30], &[49, 0, 0]);
-        assert!(webp_embed_icc(b"RIFF\0\0\0\0WEBP", &icc).is_err());
     }
 }

@@ -13,6 +13,7 @@ mod ff;
 mod job;
 mod logcap;
 mod magick;
+mod media;
 mod rules;
 mod server;
 mod vips;

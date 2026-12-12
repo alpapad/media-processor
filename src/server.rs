@@ -24,7 +24,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
-use crate::job::{temp_output, Envelope, Request};
+use crate::job::{check_media_paths, temp_output, Envelope, Request, Work};
 
 const STDERR_TAIL: usize = 200;
 
@@ -53,7 +53,11 @@ struct Worker {
 struct AppState {
     config: Config,
     exe: PathBuf,
+    /// Every worker.
     slots: Arc<Semaphore>,
+    /// The workers that `/v1/process` and `/v1/media/process` may use: all but MMP_CHECK_WORKERS, so an upload's
+    /// check always finds a worker when long video jobs hold the others.
+    heavy: Arc<Semaphore>,
     idle: Mutex<Vec<Worker>>,
     /// pid -> what the worker reported after its last job (jobs, rss_kb, threads, fds).
     workers: Mutex<BTreeMap<u32, Value>>,
@@ -76,6 +80,7 @@ async fn serve(config: Config) {
         .unwrap_or_else(|e| panic!("cannot listen on {}: {e}", config.listen));
     let state = Arc::new(AppState {
         slots: Arc::new(Semaphore::new(config.max_workers)),
+        heavy: Arc::new(Semaphore::new(config.max_workers - config.check_workers)),
         idle: Mutex::new(Vec::new()),
         workers: Mutex::new(BTreeMap::new()),
         config,
@@ -104,6 +109,8 @@ async fn serve(config: Config) {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/process", post(process))
+        .route("/v1/media/check", post(media_check))
+        .route("/v1/media/process", post(media_process))
         .layer(DefaultBodyLimit::max(1 << 20))
         .with_state(state.clone());
     axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await.expect("server failed");
@@ -245,30 +252,84 @@ fn reply(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
+fn bad_request(st: &AppState, e: String) -> Response {
+    st.stats.bad_requests.fetch_add(1, Ordering::Relaxed);
+    reply(StatusCode::BAD_REQUEST, json!({ "ok": false, "status": "rejected", "retryable": false, "error": e }))
+}
+
 async fn process(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     st.stats.requests.fetch_add(1, Ordering::Relaxed);
     let request = serde_json::from_slice::<Request>(&body)
         .map_err(|e| format!("bad request: {e}"))
         .and_then(|r| r.validate(&st.config));
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => {
-            st.stats.bad_requests.fetch_add(1, Ordering::Relaxed);
-            return reply(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e }));
+    match request {
+        Ok(r) => {
+            let timeout = r.timeout(&st.config);
+            dispatch(st, Work::Ops(r), timeout, true).await
         }
-    };
+        Err(e) => bad_request(&st, e),
+    }
+}
+
+async fn media_check(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    st.stats.requests.fetch_add(1, Ordering::Relaxed);
+    let parsed = serde_json::from_slice::<crate::media::CheckRequest>(&body)
+        .map_err(|e| format!("bad request: {e}"))
+        .and_then(|r| r.validate().map(|()| (r.time_limit_seconds, Work::Check(r))));
+    media(st, parsed, false).await
+}
+
+async fn media_process(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    st.stats.requests.fetch_add(1, Ordering::Relaxed);
+    let parsed = serde_json::from_slice::<crate::media::ProcessRequest>(&body)
+        .map_err(|e| format!("bad request: {e}"))
+        .and_then(|r| r.validate().map(|()| (r.time_limit_seconds, Work::Process(r))));
+    media(st, parsed, true).await
+}
+
+async fn media(st: Arc<AppState>, parsed: Result<(u64, Work), String>, heavy: bool) -> Response {
+    let checked = parsed.and_then(|(secs, mut work)| {
+        if secs == 0 || secs > st.config.max_timeout_secs {
+            return Err(format!("time_limit_seconds: 1 to {} (MMP_MAX_TIMEOUT_SECS)", st.config.max_timeout_secs));
+        }
+        check_media_paths(&mut work, &st.config)?;
+        Ok((secs, work))
+    });
+    match checked {
+        Ok((secs, work)) => dispatch(st, work, std::time::Duration::from_secs(secs), heavy).await,
+        Err(e) => bad_request(&st, e),
+    }
+}
+
+fn busy(st: &AppState) -> Response {
+    st.stats.busy.fetch_add(1, Ordering::Relaxed);
+    let mut r = reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "ok": false, "status": "retry", "retryable": true, "error": "all workers are busy" }),
+    );
+    r.headers_mut().insert(header::RETRY_AFTER, "1".parse().unwrap());
+    r
+}
+
+async fn dispatch(st: Arc<AppState>, work: Work, timeout: std::time::Duration, heavy: bool) -> Response {
     // No queue here: when every worker is busy, the caller retries (or another replica takes it).
+    let heavy_permit = if heavy {
+        match st.heavy.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => return busy(&st),
+        }
+    } else {
+        None
+    };
     let Ok(permit) = st.slots.clone().try_acquire_owned() else {
-        st.stats.busy.fetch_add(1, Ordering::Relaxed);
-        let mut r = reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "ok": false, "error": "all workers are busy" }));
-        r.headers_mut().insert(header::RETRY_AFTER, "1".parse().unwrap());
-        return r;
+        return busy(&st);
     };
     // The job runs in its own task: when the caller goes away (its HTTP timeout), axum drops this handler, but the
     // job still ends normally, renames its outputs and gives its worker back. Nothing half-written stays behind.
     let job = tokio::spawn(async move {
-        let response = run_on_worker(&st, request).await;
+        let response = run_on_worker(&st, work, timeout).await;
         drop(permit);
+        drop(heavy_permit);
         response
     });
     job.await.unwrap_or_else(|e| {
@@ -291,8 +352,7 @@ fn take_tail(w: &Worker) -> Vec<String> {
     w.stderr_tail.lock().unwrap().drain(..).map(|l| format!("stderr: {l}")).collect()
 }
 
-async fn run_on_worker(st: &AppState, request: Request) -> Response {
-    let timeout = request.timeout(&st.config);
+async fn run_on_worker(st: &AppState, request: Work, timeout: std::time::Duration) -> Response {
     let popped = st.idle.lock().unwrap().pop();
     let mut w = match popped {
         Some(w) => w,
@@ -308,7 +368,7 @@ async fn run_on_worker(st: &AppState, request: Request) -> Response {
         },
     };
     w.stderr_tail.lock().unwrap().clear();
-    let mut line = serde_json::to_vec(&Envelope { timeout_secs: timeout.as_secs(), request: request.clone() }).unwrap();
+    let mut line = serde_json::to_vec(&Envelope { timeout_secs: timeout.as_secs(), work: request.clone() }).unwrap();
     line.push(b'\n');
     let started = Instant::now();
 
@@ -331,7 +391,8 @@ async fn run_on_worker(st: &AppState, request: Request) -> Response {
             st.stats.timeouts.fetch_add(1, Ordering::Relaxed);
             return reply(
                 StatusCode::GATEWAY_TIMEOUT,
-                json!({ "ok": false, "pid": pid, "elapsed_ms": elapsed_ms,
+                json!({ "ok": false, "pid": pid, "elapsed_ms": elapsed_ms, "status": "retry", "retryable": true,
+                        "code": "OPTIMIZATION_TRANSIENT_FAILURE", "reason": "TIMEOUT",
                         "error": format!("timeout after {} s; the worker was killed", timeout.as_secs()) }),
             );
         }
@@ -354,7 +415,9 @@ async fn run_on_worker(st: &AppState, request: Request) -> Response {
         };
         return reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "ok": false, "pid": pid, "elapsed_ms": elapsed_ms, "error": error, "log": take_tail(&w) }),
+            json!({ "ok": false, "pid": pid, "elapsed_ms": elapsed_ms, "status": "retry", "retryable": true,
+                    "code": "OPTIMIZATION_TRANSIENT_FAILURE", "reason": "WORKER_DIED", "error": error,
+                    "log": take_tail(&w) }),
         );
     };
 
@@ -366,7 +429,8 @@ async fn run_on_worker(st: &AppState, request: Request) -> Response {
     let rss_mb = info["rss_kb"].as_u64().unwrap_or(0) / 1024;
     let c = &st.config;
     let recycle = (c.worker_max_jobs > 0 && jobs >= c.worker_max_jobs)
-        || (c.worker_max_rss_mb > 0 && rss_mb >= c.worker_max_rss_mb);
+        || (c.worker_max_rss_mb > 0 && rss_mb >= c.worker_max_rss_mb)
+        || body["retire"] == json!(true);
     if recycle {
         st.workers.lock().unwrap().remove(&pid);
         st.stats.workers_recycled.fetch_add(1, Ordering::Relaxed);
@@ -380,10 +444,16 @@ async fn run_on_worker(st: &AppState, request: Request) -> Response {
 }
 
 /// A worker that is gone: forget it and remove the half-written outputs of its job (their names have its pid).
-fn lost(st: &AppState, w: &Worker, request: &Request) {
+fn lost(st: &AppState, w: &Worker, work: &Work) {
     st.workers.lock().unwrap().remove(&w.pid);
     st.stats.workers_lost.fetch_add(1, Ordering::Relaxed);
-    for output in request.outputs() {
-        let _ = std::fs::remove_file(temp_output(output, w.pid));
+    match work {
+        Work::Ops(request) => {
+            for output in request.outputs() {
+                let _ = std::fs::remove_file(temp_output(output, w.pid));
+            }
+        }
+        Work::Check(r) => crate::media::remove_temp_files(std::path::Path::new(&r.output_dir), w.pid),
+        Work::Process(r) => crate::media::remove_temp_files(std::path::Path::new(&r.output_dir), w.pid),
     }
 }

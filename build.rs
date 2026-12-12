@@ -26,6 +26,10 @@ fn main() {
 int main(void) {
   printf("pub const MAP_RESOURCE: c_int = %d;\n", (int) MapResource);
   printf("pub const MEMORY_RESOURCE: c_int = %d;\n", (int) MemoryResource);
+  printf("pub const AREA_RESOURCE: c_int = %d;\n", (int) AreaResource);
+  printf("pub const DISK_RESOURCE: c_int = %d;\n", (int) DiskResource);
+  printf("pub const WIDTH_RESOURCE: c_int = %d;\n", (int) WidthResource);
+  printf("pub const HEIGHT_RESOURCE: c_int = %d;\n", (int) HeightResource);
   printf("pub const UNDEFINED_FILTER: c_int = %d;\n", (int) UndefinedFilter);
   printf("pub const SRGB_COLORSPACE: c_int = %d;\n", (int) sRGBColorspace);
   return 0;

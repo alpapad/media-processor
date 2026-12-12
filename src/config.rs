@@ -7,6 +7,8 @@ pub struct Config {
     pub listen: String,
     /// Jobs at the same time. One more request gets 503 at once (the caller retries).
     pub max_workers: usize,
+    /// Workers that only `/v1/media/check` can use (the uploads), always fewer than max_workers.
+    pub check_workers: usize,
     /// Upper limit of the time of one request, whatever its ops add up to.
     pub max_timeout_secs: u64,
     /// Address space of a job process (RLIMIT_AS). 0 = no limit.
@@ -38,10 +40,17 @@ fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 impl Config {
     pub fn from_env() -> Config {
+        let mut c = Config::read();
+        c.check_workers = c.check_workers.min(c.max_workers - 1);
+        c
+    }
+
+    fn read() -> Config {
         Config {
             listen: var("MMP_LISTEN", "0.0.0.0:8086".to_string()),
             max_workers: var("MMP_MAX_WORKERS", 4usize).max(1),
-            max_timeout_secs: var("MMP_MAX_TIMEOUT_SECS", 1800u64).max(1),
+            check_workers: var("MMP_CHECK_WORKERS", 1usize),
+            max_timeout_secs: var("MMP_MAX_TIMEOUT_SECS", 3600u64).max(1),
             worker_memory_mb: var("MMP_WORKER_MEMORY_MB", 3072u64),
             worker_threads: var("MMP_WORKER_THREADS", 2u32).max(1),
             root: std::env::var("MMP_ROOT")
