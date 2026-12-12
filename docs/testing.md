@@ -131,6 +131,8 @@ when HDR, and the same 4 frames of the transcode below, at 10, 35, 60 and 85 % o
 
 ## Sample media
 
+The sources, counts and types of the sample files: [samples.md](samples.md).
+
 The real-world samples are not in the repo. `tests/samples/` has the tools to get them:
 
 | File | Use |

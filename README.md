@@ -488,14 +488,33 @@ Versions, flags and notes: [docs/build.md](docs/build.md).
 
 ## Tests
 
+The service was tested with **565 real-world sample files (4.4 GB)** from public test collections (PhotoPrism,
+Jellyfin, the Kodi samples page, Android, BBC), and with 164 random files with damaged copies:
+
+- **409 videos**: H.264 (108), HEVC (63), VP9 (43), VP8 (36), AV1 (32), VVC (20), and Theora, MPEG-1/2/4, AVS2,
+  MagicYUV, DV, H.261, H.263 and others, in MP4, WebM, MKV, MOV, AVI, TS, OGG and raw streams. From 40 × 23 to 8K;
+  8 and 10 bit, 4:2:0, 4:2:2 and 4:4:4; rotated and non-square pixels; HDR10, HDR10+ and Dolby Vision 5, 8.1 and 8.4;
+  also damaged, truncated and frame-less files.
+- **149 images** in about 25 formats: JPEG, PNG, WebP, HEIC, AVIF, GIF, BMP, TIFF, JPEG XL, JPEG 2000, PSD, EXR and
+  others, up to 12,000 × 6,000.
+- **7 audio files**: AAC and MP3.
+
+Most samples are short test clips (median 2.7 s); the Jellyfin clips are 30 s at 1080p, 4K and 8K. The files are
+not in the repository: [docs/samples.md](docs/samples.md) lists the sources and how to download them.
+
+On these files: 9,500 soak requests (one worker crash, on an 8K file, fixed since; no leak), a memory and CPU measurement of 3,802 ops, a
+throughput test, and an output check (codec, size, aspect ratio, colour, duration, SSIM against the source) on the
+most difficult videos. Results: [docs/results.md](docs/results.md).
+
+Run the tests:
+
 ```shell
 docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media                      # small test files with known traits
 tests/e2e.sh media-processor /tmp/media             # every op, plus crash, memory, timeout and busy handling
 ```
 
-Soak (leak) test, memory test, throughput test and output-quality check on real-world samples:
-[docs/testing.md](docs/testing.md). Results: [docs/results.md](docs/results.md).
+Soak (leak) test, memory test, throughput test and output-quality check: [docs/testing.md](docs/testing.md).
 
 ---
 
@@ -516,6 +535,7 @@ The Dolby Vision profile 5 code is a port of libplacebo (LGPL 2.1 or later). All
 | [docs/api.md](docs/api.md) | The API reference in more detail |
 | [docs/build.md](docs/build.md) | Dockerfile stages, library versions and licences, static-link notes |
 | [docs/testing.md](docs/testing.md) | All tests and how to run them |
+| [docs/samples.md](docs/samples.md) | The test media: sources, counts, codecs, formats, how to download them |
 | [docs/results.md](docs/results.md) | Measured results: leaks, crashes, memory, CPU, throughput, output quality |
 | [docs/decisions.md](docs/decisions.md) | Assumptions, design decisions, known gaps, open questions |
 | [spikes/ez-ffmpeg/RESULTS.md](spikes/ez-ffmpeg/RESULTS.md) | The first spike: ez-ffmpeg in a static binary, compared with the `ffmpeg` CLI |
