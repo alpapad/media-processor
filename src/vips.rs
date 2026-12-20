@@ -39,8 +39,11 @@ extern "C" {
     fn vips_enum_nick(enm: usize, value: c_int) -> *const c_char;
     fn vips_band_format_get_type() -> usize;
     fn vips_interpretation_get_type() -> usize;
+    fn vips_image_get_array_int(image: *mut VipsImage, name: *const c_char, out: *mut *mut c_int, n: *mut c_int) -> c_int;
 }
 
+/// VipsSize: up or down.
+const VIPS_SIZE_BOTH: c_int = 0;
 /// VipsSize: never upscale.
 const VIPS_SIZE_DOWN: c_int = 2;
 /// core's UNBOUNDED_HEIGHT: only the width limits the thumbnail.
@@ -142,7 +145,7 @@ pub fn thumbnail(input: &str, output: &str, width: i32, save_options: &str, impo
     Ok(describe(&image))
 }
 
-// ---------------------------------------------------------------- the photo path of `media::process`
+// ---------------------------------------------------------------- the photo ops of `/v1/media/run`
 
 /// What core's VipsImageHeader has, plus the EXIF orientation and the ICC profile.
 pub struct Info {
@@ -265,11 +268,18 @@ pub fn band_min(m: &Master, band: i32) -> Result<f64, String> {
     Ok(min)
 }
 
-/// core's flattenOnWhite: the alpha band composited onto white and dropped. Changed from core: white is the
-/// opaque value of the band format (core gives 255, which is dark grey for a 16-bit image).
-pub fn flatten_on_white(m: Master) -> Result<Master, String> {
-    let white = m.info().opaque_value();
-    let background = unsafe { vips_array_double_newv(1, white) };
+/// The alpha band composited onto `rgb` (0..255, scaled to the opaque value of the band format: core scales
+/// nothing, so its white is dark grey for a 16-bit image) and dropped. A grey image takes the first value.
+pub fn flatten(m: &Master, rgb: [f64; 3]) -> Result<Master, String> {
+    let info = m.info();
+    let scale = info.opaque_value() / 255.0;
+    let background = unsafe {
+        if info.bands <= 2 {
+            vips_array_double_newv(1, rgb[0] * scale)
+        } else {
+            vips_array_double_newv(3, rgb[0] * scale, rgb[1] * scale, rgb[2] * scale)
+        }
+    };
     let mut out: *mut VipsImage = std::ptr::null_mut();
     let ret = unsafe { vips_flatten(m.0 .0, &mut out, c"background".as_ptr(), background, null::<c_char>()) };
     unsafe { vips_area_unref(background) };
@@ -310,9 +320,9 @@ pub fn encode(m: &Master, output: &str, width: i32, save: &str, to_srgb: bool) -
     Ok(unsafe { (vips_image_get_width(image.0), vips_image_get_height(image.0)) })
 }
 
-/// The clean original of a HEIC/HEIF photo: decoded, turned upright, and saved as JPEG or WebP (from the extension
-/// of `output`) at `quality`, with only the ICC profile kept. Returns the width and height written.
-pub fn clean_reencode(input: &str, output: &str, quality: u32) -> Result<(i32, i32), String> {
+/// The whole image, decoded, turned upright and saved with `save` options (format from the extension of
+/// `output`); no colour conversion and no resize. Returns the width and height written.
+pub fn reencode(input: &str, output: &str, save: &str) -> Result<(i32, i32), String> {
     let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
     let image = Image(unsafe { vips_image_new_from_file(c_input.as_ptr(), null::<c_char>()) });
     if image.0.is_null() {
@@ -323,17 +333,19 @@ pub fn clean_reencode(input: &str, output: &str, quality: u32) -> Result<(i32, i
         return Err(take_error());
     }
     let upright = Image(upright);
-    let target = CString::new(format!("{output}[Q={quality},keep=icc]")).map_err(|_| "output has a zero byte")?;
+    let target = CString::new(format!("{output}[{save}]")).map_err(|_| "output has a zero byte")?;
     if unsafe { vips_image_write_to_file(upright.0, target.as_ptr(), null::<c_char>()) } != 0 {
         return Err(take_error());
     }
     Ok(unsafe { (vips_image_get_width(upright.0), vips_image_get_height(upright.0)) })
 }
 
-/// An animated WebP: every frame (`n=-1`), at most `width` wide (never larger), saved as an animated WebP with
-/// `save` options. libvips holds the frames of the source as one tall image (width × height × frames), so the
-/// caller's megapixel limits must also cover the frames. FFmpeg has no animated WebP decoder, so this is libvips.
-pub fn animated_webp(input: &str, output: &str, width: i32, save: &str) -> Result<(i32, i32), String> {
+/// An animated WebP: every frame (`n=-1`), `width` wide (with `upscale` false, never wider than the source), saved
+/// as an animated WebP with `save` options. libvips holds the frames of the source as one tall image (width ×
+/// height × frames), so the caller's pixel limits must also cover the frames. FFmpeg has no animated WebP decoder,
+/// so this is libvips.
+pub fn animated_webp_sized(input: &str, output: &str, width: i32, save: &str, upscale: bool) -> Result<(i32, i32), String> {
+    let size = if upscale { VIPS_SIZE_BOTH } else { VIPS_SIZE_DOWN };
     let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
     let target = CString::new(format!("{output}[{save}]")).map_err(|_| "output has a zero byte")?;
     let all = Image(unsafe { vips_image_new_from_file(c_input.as_ptr(), c"n".as_ptr(), -1 as c_int, null::<c_char>()) });
@@ -343,7 +355,7 @@ pub fn animated_webp(input: &str, output: &str, width: i32, save: &str) -> Resul
     let mut out: *mut VipsImage = std::ptr::null_mut();
     let ret = unsafe {
         vips_thumbnail_image(all.0, &mut out, width, c"height".as_ptr(), UNBOUNDED_HEIGHT, c"size".as_ptr(),
-            VIPS_SIZE_DOWN, null::<c_char>())
+            size, null::<c_char>())
     };
     if ret != 0 {
         return Err(take_error());
@@ -361,4 +373,45 @@ pub fn animated_webp(input: &str, output: &str, width: i32, save: &str) -> Resul
     };
     unsafe { vips_error_clear() };
     Ok((unsafe { vips_image_get_width(image.0) }, h))
+}
+
+/// How long each frame of an animation is shown, in milliseconds (libvips's `delay`); empty for a still image or
+/// one with no delays.
+pub fn frame_delays(input: &str) -> Result<Vec<i32>, String> {
+    let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
+    let all = Image(unsafe { vips_image_new_from_file(c_input.as_ptr(), c"n".as_ptr(), -1 as c_int, null::<c_char>()) });
+    if all.0.is_null() {
+        return Err(take_error());
+    }
+    let mut data: *mut c_int = std::ptr::null_mut();
+    let mut n: c_int = 0;
+    let key = CString::new("delay").unwrap();
+    if unsafe { vips_image_get_array_int(all.0, key.as_ptr(), &mut data, &mut n) } != 0 || data.is_null() || n <= 0 {
+        unsafe { vips_error_clear() };
+        return Ok(Vec::new());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(data, n as usize) }.to_vec())
+}
+
+/// Frame `page` (from 0) of an animation, at most `width` wide, as a PNG with no metadata.
+pub fn page_png(input: &str, page: i32, width: i32, output: &str) -> Result<(), String> {
+    let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
+    let one = Image(unsafe { vips_image_new_from_file(c_input.as_ptr(), c"page".as_ptr(), page as c_int, null::<c_char>()) });
+    if one.0.is_null() {
+        return Err(take_error());
+    }
+    let mut out: *mut VipsImage = std::ptr::null_mut();
+    let ret = unsafe {
+        vips_thumbnail_image(one.0, &mut out, width, c"height".as_ptr(), UNBOUNDED_HEIGHT, c"size".as_ptr(),
+            VIPS_SIZE_DOWN, null::<c_char>())
+    };
+    if ret != 0 {
+        return Err(take_error());
+    }
+    let image = Image(out);
+    let target = CString::new(format!("{output}[keep=none]")).map_err(|_| "output has a zero byte")?;
+    if unsafe { vips_image_write_to_file(image.0, target.as_ptr(), null::<c_char>()) } != 0 {
+        return Err(take_error());
+    }
+    Ok(())
 }

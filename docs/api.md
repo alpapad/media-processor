@@ -1,7 +1,7 @@
 # API reference
 
 This page is the low-level op API (`/v1/process`). The caller's main API is [media-api.md](media-api.md)
-(`/v1/media/check` and `/v1/media/process`, one call for each file).
+(`/v1/media/run`, one call for each upload).
 
 The source of truth is the code: `src/job.rs` (request, ops, time limits, path checks), `src/server.rs`
 (endpoints, status codes, metrics), `src/worker.rs` (response), `src/ff.rs`, `src/vips.rs`, `src/magick.rs` (op
@@ -12,8 +12,7 @@ results), `src/config.rs` (settings).
 | Method and path | Answer |
 |---|---|
 | `POST /v1/process` | Runs one job: one input file and 1 to 16 ops. See below. |
-| `POST /v1/media/check` | The upload check of one file. See [media-api.md](media-api.md). |
-| `POST /v1/media/process` | All the outputs of one file. See [media-api.md](media-api.md). |
+| `POST /v1/media/run` | One file, one call: the checks, every output and the uploads, with every rule in the request. See [media-api.md](media-api.md). |
 | `GET /health` | `{"ok": true, "version", "pid", "busy", "max_workers", "workers": [{"pid", "last": {"jobs", "rss_kb", "threads", "fds"}}]}`. `last` is what each worker reported after its last job. |
 | `GET /metrics` | Prometheus text. See [Metrics](#metrics). |
 

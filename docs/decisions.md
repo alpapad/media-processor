@@ -62,42 +62,50 @@ The same as core (tested): no metadata in the outputs (no GPS, title, chapter or
 `-map_metadata -1 -map_chapters -1`); `decodes` is false for a stream with corrupted audio; core's time limits for
 each op.
 
-## The media calls (`/v1/media/check`, `/v1/media/process`)
+## The media call (`/v1/media/run`)
 
-The caller sends every setting and plan limit ([media-api.md](media-api.md#limits-and-options-come-from-the-caller)).
-These **fixed rules** stay in the service as constants, ported from core:
+**One call for each upload, with no business rule in the service.** The caller sends every rule as data: the plans
+by type, the limits of the uploader, the edits with their tolerances, the outputs with their ops, settings and
+`if` conditions, and a signed URL (or a path) for the input and for each output. The service downloads, checks,
+makes every output, uploads them, and answers once ([media-api.md](media-api.md)). core's rules as such a request:
+[media-run-core.md](media-run-core.md). A rule of core that changes is a change of that request, not of the
+service.
 
-| Constant | Value | core source |
-|---|---|---|
-| Remux: H.264 level | at most 4.2 | `VideoRemuxPolicy` |
-| Remux: frame rate | at most 60.5 fps | `VideoRemuxPolicy` |
-| Remux: audio | AAC-LC copied; another decodable codec is re-encoded | `VideoRemuxPolicy` |
-| Crop: smallest side; tolerance | 0.01; 1e-6 | `VideoCrop` |
-| Trim: end tolerance; shortest span | 200 ms; 100 ms | `VideoTrim` |
-| Overlay: PNG, largest side; ratio | 4096; 9:16 ± 2 % | the story overlay check |
-| Lossless WebP | only a PNG or WebP source with real alpha (a band minimum below the opaque value) | `WebpEncoding` |
-| Wide gamut | an ICC profile wider than sRGB (Display P3 and wider) | `IccGamut` |
-| JPEG, PNG, WebP, GIF metadata | the chunks and segments that each format keeps | `JpegMetadataStripper` and the PNG/WebP/GIF rules |
-| NSFW frames | 224 × 224 RGB, bilinear; 10 seek frames in the middle of 10 slots, else one each N s; plus the cover | `NsfwFrameExtractor` |
-| Clean original: largest file read into memory | 256 MiB | — (a limit of the service) |
+What the service still knows (facts and format knowledge, not choices):
+
+| Built in | What |
+|---|---|
+| Type sniff | The type comes from the bytes of the file; the caller sends no type. |
+| Facts | Frame counts of GIF and WebP, the ICC gamut test (core's `IccGamut`), the first decodable audio stream, the probe. |
+| `strip_metadata` | Which chunks and segments each format keeps (core's `JpegMetadataStripper` and the PNG/WebP/GIF rules); the video clean original. Largest file read into memory: 256 MiB. |
+| `sample_frames` methods | `slots` (core's 10 seeks in the middle of 10 slots, else one each N s), `spread` (frames over the length), `single`. |
+| FFmpeg graphs | core's colour filter, story graph, HDR tone-mapping, x264 settings (`threads` from `MMP_WORKER_THREADS`). |
+
+The low-level `/v1/process` op API keeps its own fixed settings (the `story` op's 1080 × 1920 frame, two audio
+channels in `remux_mp4`); `/v1/media/run` does not use them.
+
+**Tested** (`tests/media_run.py`): core's rules as a request give byte for byte the same files as the two calls
+that it replaces (`/v1/media/check`, `/v1/media/process`, removed) on the test media and on the photoprism sample
+files; with MinIO (signatures checked) and fake-gcs-server (signatures not checked) as stores. Results:
+[results.md](results.md).
 
 **Differences from core** (on purpose):
 
 | Difference | Why | Tag |
 |---|---|---|
-| `check` takes the type from the bytes of the file (`declared_type` is only a hint). `process` trusts its `type` field (the type that `check` gave): it does not sniff again. | A wrong extension or MIME type cannot choose the decoder at upload. A wrong `type` in `process` can: a PNG sent as `video/mp4` gives a one-frame MP4. | tested (100 files; the PNG as `video/mp4` case) |
+| The type comes from the bytes of the file; the client's type is not used. | A wrong extension or MIME type cannot choose the decoder. | tested (photoprism files) |
 | Animated GIF: the frames are counted from the blocks of the file. core asks ffprobe for `nb_frames`. | The same answer without a probe. | tested (4 GIFs) |
-| Animated WebP: libvips makes the animated WebP (FFmpeg cannot decode one), and the NSFW frame is the thumbnail. ffprobe gives `nb_frames=N/A` for it, so core does not find the animation. | The animation stays. | measured (ffprobe); what core then outputs is inferred |
-| An animated WebP is never larger than the source, and its thumbnail is `thumbnail_width` wide. | No upscale. | |
-| Animated WebP: width × height × frames must be within `max_megapixels`, else `TOO_MANY_PIXELS`. | libvips holds all the frames as one image. | |
-| The flatten colour is the opaque white of the band format (255 for 8 bits, 65535 for 16 bits). core uses 255. | For a 16-bit image, 255 is almost black. | inferred |
+| Animated WebP: libvips makes the animated WebP (FFmpeg cannot decode one). ffprobe gives `nb_frames=N/A` for it, so core's optimisation does not find the animation. | The animation stays. | measured (ffprobe); what core then outputs is inferred |
+| The flatten colour is scaled to the band format (65535 for 16 bits). core uses 255. | For a 16-bit image, 255 is almost black. | inferred |
 | Greyscale (4:0:0) video: the colour filter uses `iall=bt709`. | With core's filter, transcode and story fail ("Invalid argument provided to filter graph processing") on `gray`, `gray10le` and `gray12le` sources. | measured with core's filter in this service (3 quick-brown-fox files); fixed: 8, 10 and 12 bit tested, the output stays grey; inferred for core |
-| A full-range source (`yuvj420p`, `pc` range) gives a limited-range `yuv420p` output. | With core's filter the output was `yuvj420p` (full range). Players that expect TV range show it with wrong levels. | measured (hevc_4k50P, MVI_1724: now `yuv420p`, `tv`, the same luma levels as the source) |
+| A full-range source (`yuvj420p`, `pc` range) gives a limited-range `yuv420p` output. | With core's filter the output was `yuvj420p` (full range). Players that expect TV range show it with wrong levels. | measured (hevc_4k50P, MVI_1724) |
 | The optimal WebP of a wide-gamut photo keeps its ICC profile with libvips `keep=icc`. core embeds the profile itself (`WebpIcc`). | The same result, less code. | tested (HEIC: ICCP chunk present) |
-| The video clean original and `remux_mp4` keep the Dolby Vision configuration record (MP4 muxer `strict=unofficial`). | Without the record, `process` does not see profile 5 in the clean original, and the colours are purple and green. | measured (hevc_4K60P profile 5: lost before the fix, kept after; correct colours) |
-| The megapixel limit is also checked at upload (`TOO_MANY_PIXELS`). | The upload is refused at once, not later in the job. | |
+| The video clean original and the remux keep the Dolby Vision configuration record (MP4 muxer `strict=unofficial`). | Without the record, profile 5 is not seen in the clean original, and the colours are purple and green. | measured (hevc_4K60P profile 5) |
+| The pixel limits are checked before any output is made. | A file over the limit costs no decode. | tested |
 | CPU limit (RLIMIT_CPU) is a backstop: wall time × the CPUs of the worker + 30 s. The step limits and the wall time stop a slow job. | Before, a long 4K job could stop with SIGXCPU before its time limit. | |
-| HEIC/HEIF/AVIF clean original: a new JPEG (`clean.heic_to`, `clean.quality`), turned upright, with the ICC profile only. | HEIC metadata cannot be removed without a re-encode. core keeps the HEIC with its metadata (GPS). | tested (57 keys → 0) |
+| HEIC/HEIF clean original: in core's request, a new JPEG at 90 (`image`, `colour: keep`), upright, with the ICC profile only. | HEIC metadata cannot be removed without a re-encode. core keeps the HEIC with its metadata (GPS). | tested (57 keys → 0) |
+| A video that matches a plan but cannot be probed (`End of file`, `Invalid data found`) fails with `kind: media` (the same file gives the same answer). The replaced `/v1/media/process` answered `retry` (`OPTIMIZATION_TRANSIENT_FAILURE`, `PROBE_FAILED`). | A damaged file does not become good on a retry. | tested (2 photoprism WebM files) |
+| Store errors keep only the `Code` and `Message` of the store's answer, and no URL query. | S3 and GCS repeat the signed request in their errors (`StringToSign`, `SignatureProvided`): a credential. | unit test |
 
 ## Known gaps
 
@@ -109,9 +117,13 @@ These **fixed rules** stay in the service as constants, ported from core:
 | **Image formats not in the build:** JPEG XL, JPEG 2000, AVIF sequences (`.avifs`) in libvips, some BMP variants. | `vips_header` and `thumbnail` fail for them. | measured | Add the loaders if core needs them (not verified what core's hosts have). |
 | **Shutdown** does not wait for a job whose caller already went away. | That job can stop at shutdown; its temporary output stays as `.mmp-*`. | inferred; not tested | Track the job tasks and wait for them. |
 | **Not pinned:** x264 (`stable` branch) and the Alpine `-static` packages. | Two builds at different times can have different versions. | inferred | Pin x264 to a commit; use a dated Alpine image digest. |
-| **Not done:** presigned URLs, aarch64. The admin port (health and metrics on a port of their own) is not decided. | | | |
-| **libvips and ImageMagick steps have no step limit** in `/v1/media/process`. They cannot be stopped inside the worker. | A slow image step stops only at `time_limit_seconds` (504, the worker is killed). | inferred | Run them on a thread and retire the worker at the step limit. |
+| **Not done:** aarch64. The admin port (health and metrics on a port of their own) is not decided. | | | |
+| **libvips and ImageMagick steps have no step limit** in `/v1/media/run`. They cannot be stopped inside the worker. | A slow image step stops only at `time_limit_seconds` (504, the worker is killed). | inferred | Run them on a thread and retire the worker at the step limit. |
 | **Not verified:** AVIF still images through libheif and dav1d (only `.avifs` sequences were in the samples, and they fail in libvips). | | not verified | |
+| **Some videos do not give the same bytes twice**, in this service and in the calls it replaced. `bear-vp8-webvtt.webm`, `bear-320x240-multitrack.webm` and `bear-320x240-live.webm` alternate between two results on consecutive jobs of one worker (A, B, A with `MMP_MAX_WORKERS=1`, in both calls): some state stays in the worker from one job to the next. Also seen once each: `sorenson_ima.320x240.mov`, `bear-640x360-v_frag-cenc.mp4` and `bear-320x240-v_frag-vp9-cenc.mp4` (encrypted), `bear-320x240-vp9_profile2.webm`, `bear-320x240-v_frag-hevc.mp4`, `bear-320x240-v_frag-vp9.mp4`, `bear-mono-av1.mp4`. | Their optimal MP4 or NSFW frames depend on the jobs the worker ran before. | measured (three runs of each call in a fresh 1-worker container) | Not looked into. Start: run `bear-vp8-webvtt.webm` three times on one worker and diff the FFmpeg options and the decoder threads of the two results. |
+| **The clean original of a Matroska or WebM video differs on every run** (the same 60 bytes: FFmpeg's Matroska muxer writes random segment and track UIDs). | Two uploads of the same file do not give the same stored bytes; nothing else changes. | measured (two runs of the old check on test1.mkv: the same offsets as new against old) | `-fflags +bitexact` on the Matroska clean original, if byte-equal re-runs matter. |
+| **The input and the outputs are on disk** in `MMP_WORK_DIR` until the upload ends. | A worker needs the largest input plus its outputs there. A tmpfs (`emptyDir` with `medium: Memory`) counts against the pod's memory. | inferred | Size the volume: (largest input + outputs) × workers. |
+| **fake-gcs-server does not check signatures.** | The GCS test shows the URL form and the upload, not that a real GCS signature is sent unchanged. MinIO checks S3 signatures. | tested | One run against a real bucket. |
 | **Throughput** was measured on a workstation, not on the production nodes. | | | Run `tests/throughput.py` on a production node type. |
 
 ## Open questions

@@ -206,7 +206,7 @@ fn inside_root(path: &Path, config: &Config) -> bool {
     config.root.as_ref().is_none_or(|root| path.starts_with(root))
 }
 
-fn check_input(path: &str, config: &Config) -> Result<String, String> {
+pub(crate) fn check_input(path: &str, config: &Config) -> Result<String, String> {
     if !Path::new(path).is_absolute() {
         return Err(format!("input {path}: not an absolute path"));
     }
@@ -220,7 +220,7 @@ fn check_input(path: &str, config: &Config) -> Result<String, String> {
     Ok(real.to_string_lossy().into_owned())
 }
 
-fn check_output(path: &str, config: &Config) -> Result<String, String> {
+pub(crate) fn check_output(path: &str, config: &Config) -> Result<String, String> {
     let p = Path::new(path);
     let name = p.file_name().and_then(|n| n.to_str()).ok_or(format!("output {path}: no file name"))?;
     if !p.is_absolute() || name.starts_with('.') {
@@ -242,13 +242,12 @@ pub fn temp_output(output: &str, pid: u32) -> PathBuf {
     p.with_file_name(format!(".mmp-{pid}-{name}"))
 }
 
-/// The kinds of job: the ops of `/v1/process`, and the two calls of `/v1/media`.
+/// The kinds of job: the ops of `/v1/process`, and `/v1/media/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "request", rename_all = "snake_case")]
 pub enum Work {
     Ops(Request),
-    Check(crate::media::CheckRequest),
-    Process(crate::media::ProcessRequest),
+    Run(crate::run::RunRequest),
 }
 
 /// What the server sends a worker: the checked job and its time (for the worker's CPU limit).
@@ -259,26 +258,12 @@ pub struct Envelope {
     pub work: Work,
 }
 
-/// A media call's paths made canonical and checked (inside MMP_ROOT; `output_dir` an existing folder).
+/// The paths of a `/v1/media/run` call made canonical and checked (inside MMP_ROOT).
 pub fn check_media_paths(work: &mut Work, config: &Config) -> Result<(), String> {
-    let (input, overlay, dir) = match work {
-        Work::Ops(_) => return Ok(()),
-        Work::Check(r) => (&mut r.input, &mut r.overlay, &mut r.output_dir),
-        Work::Process(r) => (&mut r.input, &mut r.overlay, &mut r.output_dir),
-    };
-    *input = check_input(input, config)?;
-    if let Some(o) = overlay.as_mut() {
-        *o = check_input(o, config)?;
+    match work {
+        Work::Ops(_) => Ok(()),
+        Work::Run(r) => r.check_paths(config),
     }
-    if !Path::new(dir.as_str()).is_absolute() {
-        return Err(format!("output_dir {dir}: not an absolute path"));
-    }
-    let real = std::fs::canonicalize(dir.as_str()).map_err(|e| format!("output_dir {dir}: {e}"))?;
-    if !real.is_dir() || !inside_root(&real, config) {
-        return Err(format!("output_dir {dir}: not a folder inside MMP_ROOT"));
-    }
-    *dir = real.to_string_lossy().into_owned();
-    Ok(())
 }
 
 /// A worker also takes a bare request (from a shell: `echo '{"input":..}' | media-processor worker`).

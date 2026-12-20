@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::Config;
 use crate::job::{temp_output, Incoming, Op, Request, Work};
-use crate::{ff, logcap, magick, media, vips};
+use crate::{ff, logcap, magick, vips};
 
 struct Libraries {
     versions: Map<String, Value>,
@@ -67,8 +67,7 @@ pub fn main(config: &Config) -> ! {
                 set_cpu_budget(timeout_secs);
                 match work {
                     Work::Ops(request) => run_job(&request, config, &mut libs, pid),
-                    Work::Check(r) => run_media(&mut libs, config, pid, |_| media::check(&r)),
-                    Work::Process(r) => run_media(&mut libs, config, pid, |c| media::process(&r, c)),
+                    Work::Run(r) => run_media(&mut libs, config, pid, |c| crate::run::run(&r, c)),
                 }
             }
             Err(e) => json!({ "ok": false, "error": format!("bad job: {e}") }),
@@ -233,6 +232,7 @@ fn run(op: &Op, input: &str, out: Option<&str>, config: &Config, libs: &mut Libr
                     max_short_side: *max_short_side,
                     threads: config.worker_threads,
                     trim: *trim,
+                    canvas: ff::STORY_CANVAS,
                 },
                 *crop,
             )
@@ -250,10 +250,11 @@ fn run(op: &Op, input: &str, out: Option<&str>, config: &Config, libs: &mut Libr
                 max_short_side: *max_short_side,
                 threads: config.worker_threads,
                 trim: *trim,
+                canvas: ff::STORY_CANVAS,
             },
         ),
         Op::RemuxMp4 { audio_stream, reencode_audio, audio_channels, .. } => {
-            ff::remux_mp4(input, out()?, *audio_stream, *reencode_audio, *audio_channels)
+            ff::remux_mp4(input, out()?, *audio_stream, *reencode_audio, *audio_channels, 2)
         }
         Op::VideoThumbnail { cover_time_ms, width, .. } => ff::video_thumbnail(input, out()?, *cover_time_ms, *width),
         Op::FirstFrame { .. } => ff::first_frame(input, out()?),

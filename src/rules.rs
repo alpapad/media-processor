@@ -1,7 +1,7 @@
-//! The fixed rules of the file formats, ported from core: the crop, the trim, the overlay header, the remux rules,
-//! the allowlist type names, the ICC gamut test and the type sniff. No library runs here: these
-//! functions read bytes and numbers only, so they are safe on any upload. The limits are not here: the caller sends
-//! them in each request.
+//! Facts of a file and the arithmetic of the edits: the type sniff, the frame counts, the ICC gamut test, the
+//! first decodable audio stream, the crop and trim arithmetic, the PNG header. No library runs here: these
+//! functions read bytes and numbers only, so they are safe on any upload. No limit or choice is here: the caller
+//! sends them in each `/v1/media/run` request.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,21 +18,17 @@ pub struct Crop {
     pub height: f64,
 }
 
-/// Slack for a crop the app computed to end at an edge, whose sum lands a rounding error past it.
-const CROP_EDGE_TOLERANCE: f64 = 1e-6;
-/// The smallest side a crop may keep, as a fraction of the video.
-const CROP_MIN_SIDE: f64 = 0.01;
-
 impl Crop {
-    pub fn is_inside_the_video(&self) -> bool {
+    /// Finite, not negative, each side at least `min_side`, at most `tolerance` past an edge.
+    pub fn is_inside(&self, min_side: f64, tolerance: f64) -> bool {
         let Crop { left, top, width, height } = *self;
         [left, top, width, height].iter().all(|v| v.is_finite())
             && left >= 0.0
             && top >= 0.0
-            && width >= CROP_MIN_SIDE
-            && height >= CROP_MIN_SIDE
-            && left + width <= 1.0 + CROP_EDGE_TOLERANCE
-            && top + height <= 1.0 + CROP_EDGE_TOLERANCE
+            && width >= min_side
+            && height >= min_side
+            && left + width <= 1.0 + tolerance
+            && top + height <= 1.0 + tolerance
     }
 
     /// An FFmpeg `crop` filter of the autorotated input; a crop a hair past the edge is pulled back inside.
@@ -57,27 +53,14 @@ pub struct Trim {
     pub end_ms: u64,
 }
 
-/// What the client sends: either end may be missing (and may be negative, which is refused).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrimRequest {
-    pub start_ms: Option<i64>,
-    pub end_ms: Option<i64>,
-}
-
-/// How far an end may lie past the probed length and still mean the end.
-pub const TRIM_END_TOLERANCE_MS: i64 = 200;
-/// The shortest span kept: under it FFmpeg can cut no whole frame.
-pub const TRIM_MIN_SPAN_MS: i64 = 100;
-
 impl Trim {
     /// core's VideoTrim.within: the span asked for in a video `duration_ms` long; None when it lies outside the
-    /// video or is too short.
-    pub fn within(start_ms: Option<i64>, end_ms: Option<i64>, duration_ms: i64) -> Option<Trim> {
+    /// video (an end at most `end_tolerance_ms` past it means the end) or is shorter than `min_span_ms`.
+    pub fn within_limits(start_ms: Option<i64>, end_ms: Option<i64>, duration_ms: i64, end_tolerance_ms: i64, min_span_ms: i64) -> Option<Trim> {
         let start = start_ms.unwrap_or(0);
         let end = end_ms.map_or(duration_ms, |e| e.min(duration_ms));
-        let inside = start >= 0 && end >= 0 && end_ms.is_none_or(|e| e <= duration_ms + TRIM_END_TOLERANCE_MS);
-        (inside && end.checked_sub(start)? >= TRIM_MIN_SPAN_MS).then_some(Trim { start_ms: start as u64, end_ms: end as u64 })
+        let inside = start >= 0 && end >= 0 && end_ms.is_none_or(|e| e <= duration_ms + end_tolerance_ms);
+        (inside && end.checked_sub(start)? >= min_span_ms).then_some(Trim { start_ms: start as u64, end_ms: end as u64 })
     }
 
     pub fn keeps_all_of(&self, duration_ms: i64) -> bool {
@@ -94,31 +77,26 @@ pub fn millis(seconds: f64) -> i64 {
     (seconds * 1000.0).round() as i64
 }
 
-// ---------------------------------------------------------------- overlay (core's PngHeader and the 9:16 check)
+// ---------------------------------------------------------------- PNG header (core's PngHeader)
 
-/// Widest side an overlay PNG may declare, which bounds the decode that follows.
-pub const OVERLAY_MAX_SIDE: u32 = 4096;
-const OVERLAY_RATIO: f64 = 9.0 / 16.0;
-const OVERLAY_RATIO_TOLERANCE: f64 = 0.02;
-const OVERLAY_RATIO_EPSILON: f64 = 1e-9;
+/// Rounding slack of a ratio comparison.
+const RATIO_EPSILON: f64 = 1e-9;
 
-/// The declared size of a PNG (from its first 24 bytes), when it is positive and at most 4096 a side.
-pub fn png_header(head: &[u8]) -> Option<(u32, u32)> {
+/// The declared size of a PNG (from its first 24 bytes), when it is positive and at most `max_side` a side.
+pub fn png_header_within(head: &[u8], max_side: u32) -> Option<(u32, u32)> {
     const SIG_IHDR: [u8; 16] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
     if head.len() < 24 || head[..16] != SIG_IHDR {
         return None;
     }
     let w = i32::from_be_bytes(head[16..20].try_into().unwrap());
     let h = i32::from_be_bytes(head[20..24].try_into().unwrap());
-    (w > 0 && h > 0 && w as u32 <= OVERLAY_MAX_SIDE && h as u32 <= OVERLAY_MAX_SIDE).then_some((w as u32, h as u32))
+    (w > 0 && h > 0 && w as u32 <= max_side && h as u32 <= max_side).then_some((w as u32, h as u32))
 }
 
-/// A PNG of the 9:16 story frame, within 2 %.
-pub fn is_overlay_png(head: &[u8]) -> bool {
-    png_header(head).is_some_and(|(w, h)| {
-        let ratio = w as f64 / h as f64;
-        (ratio - OVERLAY_RATIO).abs() / OVERLAY_RATIO <= OVERLAY_RATIO_TOLERANCE + OVERLAY_RATIO_EPSILON
-    })
+/// `w / h` within `tolerance` (relative) of `aspect[0] / aspect[1]`.
+pub fn ratio_within(w: u32, h: u32, aspect: [f64; 2], tolerance: f64) -> bool {
+    let want = aspect[0] / aspect[1];
+    ((w as f64 / h as f64) - want).abs() / want <= tolerance + RATIO_EPSILON
 }
 
 // ---------------------------------------------------------------- type names (core's UploadMimeAllowlist)
@@ -127,15 +105,6 @@ pub fn is_overlay_png(head: &[u8]) -> bool {
 pub fn normalize_type(t: &str) -> String {
     let base = t.split(';').next().unwrap_or("").trim().to_lowercase();
     if base == "image/jpg" { "image/jpeg".into() } else { base }
-}
-
-/// An allowlist as core parses it: exact `<prefix><subtype>` entries only.
-pub fn parse_allowlist(entries: &[String], prefix: &str) -> Vec<String> {
-    entries
-        .iter()
-        .map(|e| normalize_type(e))
-        .filter(|t| !t.contains('*') && t.starts_with(prefix) && t.len() > prefix.len())
-        .collect()
 }
 
 // ---------------------------------------------------------------- type sniff (not in core)
@@ -324,40 +293,10 @@ pub fn webp_frames(data: &[u8], limit: usize) -> usize {
     frames
 }
 
-// ---------------------------------------------------------------- remux (core's VideoRemuxPolicy)
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VideoPath {
-    Remux,
-    RemuxReencodeAudio,
-    Transcode,
-}
-
-const H264_PROFILES: [&str; 4] = ["baseline", "constrained baseline", "main", "high"];
-/// FFmpeg reports the H.264 level ×10: 42 = level 4.2.
-const MAX_H264_LEVEL: i64 = 42;
-const SDR_COLOUR_TAGS: [&str; 6] = ["bt709", "smpte170m", "bt470bg", "unknown", "unspecified", ""];
-const MAX_FPS: f64 = 60.0;
-/// VFR phone captures average slightly above their nominal rate.
-const FPS_TOLERANCE: f64 = 0.5;
-const MAX_AUDIO_CHANNELS: i64 = 2;
+// ---------------------------------------------------------------- audio
 
 fn lower(v: &Value) -> String {
     v.as_str().unwrap_or("").trim().to_lowercase()
-}
-
-/// Java's text of a value in a reason: null, or the value (a double always with a decimal point).
-fn java(v: &Value) -> String {
-    match v {
-        Value::Null => "null".into(),
-        Value::String(s) => s.clone(),
-        Value::Number(n) if n.is_f64() => {
-            let f = n.as_f64().unwrap();
-            if f.fract() == 0.0 { format!("{f:.1}") } else { format!("{f}") }
-        }
-        other => other.to_string(),
-    }
 }
 
 /// The audio stream that core uses: the first audio stream whose codec FFmpeg knows and can decode.
@@ -365,70 +304,6 @@ pub fn first_decodable_audio(probe: &Value) -> Option<&Value> {
     probe["audio_streams"].as_array()?.iter().find(|a| {
         a["decodable"].as_bool().unwrap_or(false) && !matches!(lower(&a["codec"]).as_str(), "" | "unknown" | "none")
     })
-}
-
-/// core's VideoRemuxPolicy.decide, on the service's probe.
-pub fn remux_decision(probe: &Value, max_short_side: u32, max_bitrate: u64) -> (VideoPath, String) {
-    if let Some(reason) = video_rejection(probe, max_short_side, max_bitrate) {
-        return (VideoPath::Transcode, reason);
-    }
-    match first_decodable_audio(probe) {
-        None => (VideoPath::Remux, "compliant".into()),
-        Some(a) => {
-            let ok = lower(&a["codec"]) == "aac"
-                && lower(&a["profile"]) == "lc"
-                && a["channels"].as_i64().is_some_and(|c| c <= MAX_AUDIO_CHANNELS);
-            if ok {
-                (VideoPath::Remux, "compliant".into())
-            } else {
-                (
-                    VideoPath::RemuxReencodeAudio,
-                    format!("audio={}/{}/{}", java(&a["codec"]), java(&a["profile"]), java(&a["channels"])),
-                )
-            }
-        }
-    }
-}
-
-fn video_rejection(probe: &Value, max_short_side: u32, max_bitrate: u64) -> Option<String> {
-    let v = &probe["video"];
-    let format = lower(&probe["format_name"]);
-    if !format.split(',').any(|f| f == "mp4" || f == "mov") {
-        return Some(format!("container={}", java(&probe["format_name"])));
-    }
-    if lower(&v["codec"]) != "h264" {
-        return Some(format!("codec={}", java(&v["codec"])));
-    }
-    if !H264_PROFILES.contains(&lower(&v["profile"]).as_str()) {
-        return Some(format!("profile={}", java(&v["profile"])));
-    }
-    if v["level"].as_i64().is_none_or(|l| l > MAX_H264_LEVEL) {
-        return Some(format!("level={}", java(&v["level"])));
-    }
-    if lower(&v["pix_fmt"]) != "yuv420p" {
-        return Some(format!("pix_fmt={}", java(&v["pix_fmt"])));
-    }
-    for (key, name) in [("color_transfer", "transfer"), ("color_primaries", "primaries"), ("color_space", "colorspace")]
-    {
-        if !SDR_COLOUR_TAGS.contains(&lower(&v[key]).as_str()) {
-            return Some(format!("{name}={}", java(&v[key])));
-        }
-    }
-    let (Some(w), Some(h)) = (v["width"].as_i64(), v["height"].as_i64()) else {
-        return Some("size=unknown".into());
-    };
-    let short = w.min(h);
-    if max_short_side > 0 && short > max_short_side as i64 {
-        return Some(format!("short_side={short}"));
-    }
-    if v["fps"].as_f64().is_none_or(|f| f > MAX_FPS + FPS_TOLERANCE) {
-        return Some(format!("fps={}", java(&v["fps"])));
-    }
-    let bitrate = v["bit_rate"].as_u64().or(probe["bit_rate"].as_u64());
-    if bitrate.is_none_or(|b| b > max_bitrate) {
-        return Some(format!("bitrate={}", bitrate.map_or("null".into(), |b| b.to_string())));
-    }
-    None
 }
 
 // ---------------------------------------------------------------- ICC gamut (core's IccGamut)
@@ -499,36 +374,35 @@ fn icc_wider(icc: &[u8]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn crop_matches_core() {
         let c = |l, t, w, h| Crop { left: l, top: t, width: w, height: h };
-        assert!(c(0.0, 0.0, 1.0, 1.0).is_inside_the_video());
-        assert!(c(0.5, 0.5, 0.5, 0.5 + 1e-7).is_inside_the_video());
-        assert!(!c(0.5, 0.5, 0.5, 0.5 + 1e-5).is_inside_the_video());
-        assert!(!c(0.0, 0.0, 0.009, 1.0).is_inside_the_video());
-        assert!(!c(-0.1, 0.0, 0.5, 0.5).is_inside_the_video());
-        assert!(!c(f64::NAN, 0.0, 0.5, 0.5).is_inside_the_video());
+        assert!(c(0.0, 0.0, 1.0, 1.0).is_inside(0.01, 1e-6));
+        assert!(c(0.5, 0.5, 0.5, 0.5 + 1e-7).is_inside(0.01, 1e-6));
+        assert!(!c(0.5, 0.5, 0.5, 0.5 + 1e-5).is_inside(0.01, 1e-6));
+        assert!(!c(0.0, 0.0, 0.009, 1.0).is_inside(0.01, 1e-6));
+        assert!(!c(-0.1, 0.0, 0.5, 0.5).is_inside(0.01, 1e-6));
+        assert!(!c(f64::NAN, 0.0, 0.5, 0.5).is_inside(0.01, 1e-6));
         assert_eq!(c(0.5, 0.0, 0.5000001, 1.0).ffmpeg_filter(), "crop=iw*0.500000:ih*1.000000:iw*0.500000:ih*0.000000");
     }
 
     /// core's VideoTrimTest.
     #[test]
     fn trim_matches_core() {
-        assert_eq!(Trim::within(Some(1000), Some(5000), 10_000), Some(Trim { start_ms: 1000, end_ms: 5000 }));
-        assert_eq!(Trim::within(None, None, 10_000), Some(Trim { start_ms: 0, end_ms: 10_000 }));
-        assert_eq!(Trim::within(Some(2000), None, 10_000), Some(Trim { start_ms: 2000, end_ms: 10_000 }));
+        assert_eq!(Trim::within_limits(Some(1000), Some(5000), 10_000, 200, 100), Some(Trim { start_ms: 1000, end_ms: 5000 }));
+        assert_eq!(Trim::within_limits(None, None, 10_000, 200, 100), Some(Trim { start_ms: 0, end_ms: 10_000 }));
+        assert_eq!(Trim::within_limits(Some(2000), None, 10_000, 200, 100), Some(Trim { start_ms: 2000, end_ms: 10_000 }));
         // an end within the tolerance is pulled back to the end; past it, refused
-        assert_eq!(Trim::within(Some(0), Some(10_200), 10_000), Some(Trim { start_ms: 0, end_ms: 10_000 }));
-        assert_eq!(Trim::within(Some(0), Some(10_201), 10_000), None);
+        assert_eq!(Trim::within_limits(Some(0), Some(10_200), 10_000, 200, 100), Some(Trim { start_ms: 0, end_ms: 10_000 }));
+        assert_eq!(Trim::within_limits(Some(0), Some(10_201), 10_000, 200, 100), None);
         // too short, negative, reversed
-        assert_eq!(Trim::within(Some(1000), Some(1099), 10_000), None);
-        assert_eq!(Trim::within(Some(1000), Some(1100), 10_000), Some(Trim { start_ms: 1000, end_ms: 1100 }));
-        assert_eq!(Trim::within(Some(-1), Some(5000), 10_000), None);
-        assert_eq!(Trim::within(Some(0), Some(-5), 10_000), None);
-        assert_eq!(Trim::within(Some(5000), Some(1000), 10_000), None);
-        assert_eq!(Trim::within(Some(0), Some(i64::MIN), 10_000), None);
+        assert_eq!(Trim::within_limits(Some(1000), Some(1099), 10_000, 200, 100), None);
+        assert_eq!(Trim::within_limits(Some(1000), Some(1100), 10_000, 200, 100), Some(Trim { start_ms: 1000, end_ms: 1100 }));
+        assert_eq!(Trim::within_limits(Some(-1), Some(5000), 10_000, 200, 100), None);
+        assert_eq!(Trim::within_limits(Some(0), Some(-5), 10_000, 200, 100), None);
+        assert_eq!(Trim::within_limits(Some(5000), Some(1000), 10_000, 200, 100), None);
+        assert_eq!(Trim::within_limits(Some(0), Some(i64::MIN), 10_000, 200, 100), None);
         assert!(Trim { start_ms: 0, end_ms: 10_000 }.keeps_all_of(10_000));
         assert!(!Trim { start_ms: 1, end_ms: 10_000 }.keeps_all_of(10_000));
         assert_eq!(millis(1.2345), 1235);
@@ -541,23 +415,22 @@ mod tests {
         b
     }
 
+    /// core's overlay check: a PNG header of at most 4096 a side, 9:16 within 2 %.
     #[test]
     fn overlay_header() {
-        assert!(is_overlay_png(&png(1080, 1920)));
-        assert!(is_overlay_png(&png(1101, 1920))); // +1.96 %
-        assert!(!is_overlay_png(&png(1103, 1920)));
-        assert!(!is_overlay_png(&png(2304, 4097)));
-        assert!(!is_overlay_png(&png(0, 1920)));
-        assert!(!is_overlay_png(&png(1080, 1920)[..20]));
-        assert!(!is_overlay_png(b"GIF89a................."));
+        let overlay = |head: &[u8]| png_header_within(head, 4096).is_some_and(|(w, h)| ratio_within(w, h, [9.0, 16.0], 0.02));
+        assert!(overlay(&png(1080, 1920)));
+        assert!(overlay(&png(1101, 1920))); // +1.96 %
+        assert!(!overlay(&png(1103, 1920)));
+        assert!(!overlay(&png(2304, 4097)));
+        assert!(!overlay(&png(0, 1920)));
+        assert!(!overlay(&png(1080, 1920)[..20]));
+        assert!(!overlay(b"GIF89a................."));
     }
 
-    /// core's UploadMimeAllowlistTest.
     #[test]
     fn type_names() {
         assert_eq!(normalize_type(" Image/JPG ; q=1"), "image/jpeg");
-        let list = parse_allowlist(&["image/*".into(), "video/mp4".into(), "image/png".into(), "image/".into()], "image/");
-        assert_eq!(list, vec!["image/png"]);
     }
 
     #[test]
@@ -607,71 +480,6 @@ mod tests {
         g.push(0x3B);
         assert_eq!(gif_frames(&g, 10), 2);
         assert_eq!(gif_frames(&g[..20], 10), 0);
-    }
-
-    fn probe() -> Value {
-        json!({
-            "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "bit_rate": 4_200_000,
-            "video": { "codec": "h264", "profile": "High", "level": 40, "pix_fmt": "yuv420p",
-                       "color_transfer": "bt709", "color_primaries": "bt709", "color_space": "bt709",
-                       "width": 1920, "height": 1080, "fps": 30.0, "bit_rate": 4_000_000 },
-            "audio_streams": [{ "codec": "aac", "profile": "LC", "channels": 2, "decodable": true }],
-        })
-    }
-
-    /// core's VideoRemuxPolicyTest table.
-    #[test]
-    fn remux_matches_core() {
-        let case = |change: &dyn Fn(&mut Value)| {
-            let mut p = probe();
-            change(&mut p);
-            let (path, reason) = remux_decision(&p, 1080, 8_000_000);
-            (path, reason)
-        };
-        use VideoPath::*;
-        let remux = (Remux, "compliant".to_string());
-        assert_eq!(case(&|_| {}), remux);
-        assert_eq!(case(&|p| p["audio_streams"] = json!([])), remux);
-        assert_eq!(case(&|p| { p["video"]["color_transfer"] = Value::Null; p["video"]["color_space"] = Value::Null; }), remux);
-        assert_eq!(case(&|p| p["video"]["color_primaries"] = json!("unknown")), remux);
-        assert_eq!(case(&|p| { p["video"]["color_transfer"] = json!("smpte170m"); p["video"]["color_primaries"] = json!("bt470bg"); }), remux);
-        assert_eq!(case(&|p| { p["video"]["profile"] = json!("Constrained Baseline"); p["video"]["level"] = json!(31); }), remux);
-        assert_eq!(case(&|p| { p["video"]["profile"] = json!("Main"); p["video"]["level"] = json!(42); p["video"]["fps"] = json!(60.0); }), remux);
-        assert_eq!(case(&|p| p["video"]["fps"] = json!(60.02)), remux);
-        assert_eq!(case(&|p| p["video"]["bit_rate"] = json!(8_000_000)), remux);
-        assert_eq!(case(&|p| p["video"]["bit_rate"] = Value::Null), remux);
-        assert_eq!(case(&|p| { p["video"]["width"] = json!(1080); p["video"]["height"] = json!(1920); }), remux);
-        assert_eq!(case(&|p| p["audio_streams"][0]["channels"] = json!(1)), remux);
-
-        let t = |r: &str| (Transcode, r.to_string());
-        assert_eq!(case(&|p| p["video"]["codec"] = json!("hevc")), t("codec=hevc"));
-        assert_eq!(case(&|p| p["video"]["color_transfer"] = json!("arib-std-b67")), t("transfer=arib-std-b67"));
-        assert_eq!(case(&|p| p["video"]["color_primaries"] = json!("bt2020")), t("primaries=bt2020"));
-        assert_eq!(case(&|p| p["video"]["color_space"] = json!("bt2020nc")), t("colorspace=bt2020nc"));
-        assert_eq!(case(&|p| p["video"]["bit_rate"] = json!(18_000_000)), t("bitrate=18000000"));
-        assert_eq!(case(&|p| { p["video"]["bit_rate"] = Value::Null; p["bit_rate"] = Value::Null; }), t("bitrate=null"));
-        assert_eq!(case(&|p| { p["video"]["profile"] = json!("High 10"); p["video"]["pix_fmt"] = json!("yuv420p10le"); }), t("profile=High 10"));
-        assert_eq!(case(&|p| p["video"]["pix_fmt"] = json!("yuvj420p")), t("pix_fmt=yuvj420p"));
-        assert_eq!(case(&|p| p["video"]["level"] = json!(51)), t("level=51"));
-        assert_eq!(case(&|p| p["video"]["level"] = Value::Null), t("level=null"));
-        assert_eq!(case(&|p| { p["video"]["width"] = json!(3840); p["video"]["height"] = json!(2160); }), t("short_side=2160"));
-        assert_eq!(case(&|p| p["video"]["fps"] = json!(120.0)), t("fps=120.0"));
-        assert_eq!(case(&|p| p["video"]["fps"] = Value::Null), t("fps=null"));
-        assert_eq!(case(&|p| p["format_name"] = json!("matroska,webm")), t("container=matroska,webm"));
-        assert_eq!(case(&|p| p["video"]["width"] = Value::Null), t("size=unknown"));
-        assert_eq!(case(&|p| { p["video"]["codec"] = json!("hevc"); p["audio_streams"][0]["codec"] = json!("ac3"); }), t("codec=hevc"));
-
-        let a = |r: &str| (RemuxReencodeAudio, r.to_string());
-        assert_eq!(case(&|p| p["audio_streams"][0] = json!({ "codec": "ac3", "profile": null, "channels": 6, "decodable": true })), a("audio=ac3/null/6"));
-        assert_eq!(case(&|p| p["audio_streams"][0]["channels"] = json!(6)), a("audio=aac/LC/6"));
-        assert_eq!(case(&|p| p["audio_streams"][0]["profile"] = json!("HE-AAC")), a("audio=aac/HE-AAC/2"));
-        // an APAC track with no decoder before the AAC fallback: the AAC one counts
-        assert_eq!(case(&|p| p["audio_streams"] = json!([{ "codec": "apac", "decodable": false }, { "codec": "aac", "profile": "LC", "channels": 2, "decodable": true }])), remux);
-
-        let mut p = probe();
-        p["video"]["width"] = json!(3840);
-        p["video"]["height"] = json!(2160);
-        assert_eq!(remux_decision(&p, 0, 8_000_000).0, Remux);
     }
 
     fn icc_with(colorants: &[([u8; 4], (f64, f64, f64))], space: &[u8; 4]) -> Vec<u8> {

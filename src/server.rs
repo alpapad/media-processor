@@ -55,9 +55,6 @@ struct AppState {
     exe: PathBuf,
     /// Every worker.
     slots: Arc<Semaphore>,
-    /// The workers that `/v1/process` and `/v1/media/process` may use: all but MMP_CHECK_WORKERS, so an upload's
-    /// check always finds a worker when long video jobs hold the others.
-    heavy: Arc<Semaphore>,
     idle: Mutex<Vec<Worker>>,
     /// pid -> what the worker reported after its last job (jobs, rss_kb, threads, fds).
     workers: Mutex<BTreeMap<u32, Value>>,
@@ -75,12 +72,16 @@ pub fn main(config: Config) {
 
 async fn serve(config: Config) {
     let exe = std::env::current_exe().expect("cannot find my own executable");
+    // `/v1/media/run` downloads and writes its outputs there: refuse to start rather than fail every call.
+    let probe = config.work_dir.join(format!(".mmp-start-{}", std::process::id()));
+    std::fs::create_dir(&probe)
+        .and_then(|()| std::fs::remove_dir(&probe))
+        .unwrap_or_else(|e| panic!("MMP_WORK_DIR {}: cannot write there: {e}", config.work_dir.display()));
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .unwrap_or_else(|e| panic!("cannot listen on {}: {e}", config.listen));
     let state = Arc::new(AppState {
         slots: Arc::new(Semaphore::new(config.max_workers)),
-        heavy: Arc::new(Semaphore::new(config.max_workers - config.check_workers)),
         idle: Mutex::new(Vec::new()),
         workers: Mutex::new(BTreeMap::new()),
         config,
@@ -109,8 +110,7 @@ async fn serve(config: Config) {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/process", post(process))
-        .route("/v1/media/check", post(media_check))
-        .route("/v1/media/process", post(media_process))
+        .route("/v1/media/run", post(media_run))
         .layer(DefaultBodyLimit::max(1 << 20))
         .with_state(state.clone());
     axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await.expect("server failed");
@@ -265,29 +265,21 @@ async fn process(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     match request {
         Ok(r) => {
             let timeout = r.timeout(&st.config);
-            dispatch(st, Work::Ops(r), timeout, true).await
+            dispatch(st, Work::Ops(r), timeout).await
         }
         Err(e) => bad_request(&st, e),
     }
 }
 
-async fn media_check(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn media_run(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     st.stats.requests.fetch_add(1, Ordering::Relaxed);
-    let parsed = serde_json::from_slice::<crate::media::CheckRequest>(&body)
+    let parsed = serde_json::from_slice::<crate::run::RunRequest>(&body)
         .map_err(|e| format!("bad request: {e}"))
-        .and_then(|r| r.validate().map(|()| (r.time_limit_seconds, Work::Check(r))));
-    media(st, parsed, false).await
+        .and_then(|r| r.validate().map(|()| (r.time_limit_seconds, Work::Run(r))));
+    media(st, parsed).await
 }
 
-async fn media_process(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
-    st.stats.requests.fetch_add(1, Ordering::Relaxed);
-    let parsed = serde_json::from_slice::<crate::media::ProcessRequest>(&body)
-        .map_err(|e| format!("bad request: {e}"))
-        .and_then(|r| r.validate().map(|()| (r.time_limit_seconds, Work::Process(r))));
-    media(st, parsed, true).await
-}
-
-async fn media(st: Arc<AppState>, parsed: Result<(u64, Work), String>, heavy: bool) -> Response {
+async fn media(st: Arc<AppState>, parsed: Result<(u64, Work), String>) -> Response {
     let checked = parsed.and_then(|(secs, mut work)| {
         if secs == 0 || secs > st.config.max_timeout_secs {
             return Err(format!("time_limit_seconds: 1 to {} (MMP_MAX_TIMEOUT_SECS)", st.config.max_timeout_secs));
@@ -296,7 +288,7 @@ async fn media(st: Arc<AppState>, parsed: Result<(u64, Work), String>, heavy: bo
         Ok((secs, work))
     });
     match checked {
-        Ok((secs, work)) => dispatch(st, work, std::time::Duration::from_secs(secs), heavy).await,
+        Ok((secs, work)) => dispatch(st, work, std::time::Duration::from_secs(secs)).await,
         Err(e) => bad_request(&st, e),
     }
 }
@@ -311,16 +303,8 @@ fn busy(st: &AppState) -> Response {
     r
 }
 
-async fn dispatch(st: Arc<AppState>, work: Work, timeout: std::time::Duration, heavy: bool) -> Response {
+async fn dispatch(st: Arc<AppState>, work: Work, timeout: std::time::Duration) -> Response {
     // No queue here: when every worker is busy, the caller retries (or another replica takes it).
-    let heavy_permit = if heavy {
-        match st.heavy.clone().try_acquire_owned() {
-            Ok(p) => Some(p),
-            Err(_) => return busy(&st),
-        }
-    } else {
-        None
-    };
     let Ok(permit) = st.slots.clone().try_acquire_owned() else {
         return busy(&st);
     };
@@ -329,7 +313,6 @@ async fn dispatch(st: Arc<AppState>, work: Work, timeout: std::time::Duration, h
     let job = tokio::spawn(async move {
         let response = run_on_worker(&st, work, timeout).await;
         drop(permit);
-        drop(heavy_permit);
         response
     });
     job.await.unwrap_or_else(|e| {
@@ -453,7 +436,6 @@ fn lost(st: &AppState, w: &Worker, work: &Work) {
                 let _ = std::fs::remove_file(temp_output(output, w.pid));
             }
         }
-        Work::Check(r) => crate::media::remove_temp_files(std::path::Path::new(&r.output_dir), w.pid),
-        Work::Process(r) => crate::media::remove_temp_files(std::path::Path::new(&r.output_dir), w.pid),
+        Work::Run(r) => r.remove_leftovers(&st.config, w.pid),
     }
 }

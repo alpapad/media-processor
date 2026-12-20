@@ -3,11 +3,11 @@
 An HTTP service that converts and inspects media files: probe videos, transcode to MP4, make 9:16 story videos,
 remux, take video thumbnails, make animated WebP, and make image thumbnails and normalized images.
 
-The caller's main API is **two calls for each file** ([docs/media-api.md](docs/media-api.md)):
-`POST /v1/media/check` at upload (the upload rules, a clean original without metadata) and
-`POST /v1/media/process` in the background job (all the outputs: the optimal file, the thumbnail, the NSFW frames).
-The caller sends every setting and plan limit; the format rules of the caller's old pipeline are in the service.
-`POST /v1/process` is the low-level op API below.
+The caller's main API is **one call for each upload**, `POST /v1/media/run` ([docs/media-api.md](docs/media-api.md)):
+the service downloads the file (a signed URL, or a path), checks it, makes every output, uploads them (signed URLs,
+or paths) and answers once. Every rule is in the request: the plans by type, the limits, the edits, the outputs and
+their settings. The service has no business rule; core's rules as a request are in
+[docs/media-run-core.md](docs/media-run-core.md). `POST /v1/process` is the low-level op API below.
 
 **FFmpeg 8.1.4, libvips 8.18.2 and ImageMagick 7.1.2 are linked into one static executable** (`static-pie`, musl).
 The container image is `FROM scratch` with that one file: no shared libraries, no shell, no other programs.
@@ -121,8 +121,7 @@ read and write inside one folder.
 
 | Method and path | Use |
 |---|---|
-| `POST /v1/media/check` | The upload check of one file. See [docs/media-api.md](docs/media-api.md). |
-| `POST /v1/media/process` | All the outputs of one file. See [docs/media-api.md](docs/media-api.md). |
+| `POST /v1/media/run` | One file, one call: the checks, every output and the uploads, with every rule in the request. See [docs/media-api.md](docs/media-api.md). |
 | `POST /v1/process` | Run one job of ops. Body: a JSON request (at most 1 MB). |
 | `GET /health` | Liveness and state: `{"ok": true, "version", "pid", "busy", "max_workers", "workers": [{"pid", "last": {"jobs", "rss_kb", "threads", "fds"}}]}` |
 | `GET /metrics` | Prometheus metrics. See [Monitoring](#monitoring). |
@@ -360,13 +359,14 @@ Environment variables:
 | `MMP_LISTEN` | `0.0.0.0:8086` | Listen address. |
 | `MMP_ROOT` | none | When set, every input, output and overlay must be inside this folder. **Set it in production.** |
 | `MMP_MAX_WORKERS` | `4` | Number of workers = jobs at the same time. One more request gets 503. |
-| `MMP_CHECK_WORKERS` | `1` | Workers kept for `/v1/media/check`: `/v1/media/process` and `/v1/process` use at most `MMP_MAX_WORKERS` minus this. |
 | `MMP_WORKER_THREADS` | `2` | Threads of each stage of a job (decoder, filters, encoder, libvips). The stages run at the same time, so one job uses more cores than this: a 4K HEVC transcode at 2 threads uses about 4 cores. |
 | `MMP_WORKER_MEMORY_MB` | `3072` | Memory limit of each worker (address space, `RLIMIT_AS`). 0 = no limit. |
 | `MMP_WORKER_MAX_JOBS` | `500` | A worker is replaced after this many jobs. 0 = never. |
 | `MMP_WORKER_MAX_RSS_MB` | `1024` | A worker is replaced when its memory after a job is above this. 0 = never. |
 | `MMP_MAX_TIMEOUT_SECS` | `3600` | Upper limit of the time of one request (`time_limit_seconds` of a media call). |
 | `MMP_MAGICK_MEMORY_MB`, `MMP_MAGICK_MAP_MB` | `256`, `512` | ImageMagick memory limits. |
+| `MMP_WORK_DIR` | `TMPDIR` (`/tmp`) | The work folders of `/v1/media/run`: the downloaded input and the outputs before their upload. Size it for the largest input plus its outputs, for each worker. |
+| `MMP_CA_FILE` | none | A PEM file of root certificates that replaces the built-in Mozilla roots, for a private CA. Put the public roots in it too when both are needed. |
 | `MMP_TEST_OPS` | `0` | `1` turns on the test ops `test_crash`, `test_sleep` (`secs`) and `test_alloc` (`mb`). For tests only. |
 
 ---
@@ -524,6 +524,9 @@ Run the tests:
 docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media                      # small test files with known traits
 tests/e2e.sh media-processor /tmp/media             # every op, plus crash, memory, timeout and busy handling
+tests/objstores.sh up /tmp/stores                   # MinIO and a GCS fake, with TLS
+python3 tests/media_run.py media-processor /tmp/media /tmp/stores   # /v1/media/run with signed URLs
+tests/objstores.sh down
 ```
 
 Soak (leak) test, memory test, throughput test and output-quality check: [docs/testing.md](docs/testing.md).

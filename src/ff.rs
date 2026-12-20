@@ -240,22 +240,23 @@ fn short_edge_cap(max: u32) -> String {
     format!("scale=w=if(lte(iw\\,ih)\\,{w}\\,-2):h=if(lte(iw\\,ih)\\,-2\\,{h})")
 }
 
-const STORY_W: i64 = 1080;
-const STORY_H: i64 = 1920;
+/// core's story frame, for the `story` op of `/v1/process` (`/v1/media/run` takes the canvas from the request).
+pub const STORY_CANVAS: (i64, i64) = (1080, 1920);
 
 fn even_at_least_two(v: i64) -> i64 {
     (v - v % 2).max(2)
 }
 
-/// core's storyCanvas.
-fn story_canvas(display: Option<(i64, i64)>, max_short_side: u32) -> String {
-    let cap = if max_short_side > 0 { STORY_W.min(max_short_side as i64) } else { STORY_W };
+/// core's storyCanvas, for a canvas of `cw × ch`: at most `cw` wide (and `max_short_side`), not wider than the
+/// video needs.
+fn story_canvas(display: Option<(i64, i64)>, max_short_side: u32, (cw, ch): (i64, i64)) -> String {
+    let cap = if max_short_side > 0 { cw.min(max_short_side as i64) } else { cw };
     let fitted = match display {
-        Some((w, h)) => w.max(h * STORY_W / STORY_H),
+        Some((w, h)) => w.max(h * cw / ch),
         None => cap,
     };
     let w = even_at_least_two(cap.min(fitted));
-    let h = even_at_least_two(w * STORY_H / STORY_W);
+    let h = even_at_least_two(w * ch / cw);
     format!("{w}:{h}")
 }
 
@@ -296,7 +297,7 @@ thread_local! {
     static DEADLINE: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
 }
 
-/// The end of the time of the next FFmpeg runs of this thread (a step of `media::process`), or None. A run that is
+/// The end of the time of the next FFmpeg runs of this thread (an output of `/v1/media/run`), or None. A run that is
 /// still busy then is stopped, and its error starts with TIMEOUT. The worker exits after such a job, so no FFmpeg
 /// thread of the stopped run stays.
 pub fn set_deadline(secs: Option<u64>) {
@@ -379,6 +380,8 @@ pub struct Encode<'a> {
     pub threads: u32,
     /// Only this span of the input (core's VideoTrim input options: video and audio are cut alike).
     pub trim: Option<Trim>,
+    /// The story frame (`story_mp4` only): width and height of its shape.
+    pub canvas: (i64, i64),
 }
 
 /// `open_video` with core's trim: `-ss start -t span` as input options.
@@ -424,7 +427,7 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
     let probe = probe(input)?;
     let (space, primaries, transfer, display) = video_tags(&probe);
     let color = color_filter(&space, &primaries, &transfer);
-    let frame = story_canvas(display, e.max_short_side);
+    let frame = story_canvas(display, e.max_short_side, e.canvas);
     let graph = story_graph(&square_pixels(&probe, false), color, &frame, crop, overlay.is_some());
     let mut b = FfmpegContext::builder().input(open_trimmed(input, &probe, e.trim));
     if let Some(png) = overlay {
@@ -444,7 +447,8 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
 /// colours are wrong (IPT shown as YUV).
 const KEEP_DOVI_STRICT: &str = "unofficial";
 
-pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, channels: Option<u32>) -> Result<Value, String> {
+/// `reencode`: the audio to AAC, mixed down to `max_channels` when `channels` is more.
+pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, channels: Option<u32>, max_channels: u32) -> Result<Value, String> {
     let mut o = Output::from(out)
         .add_stream_map_with_copy("0:v:0")
         .set_format_opt("movflags", "+faststart")
@@ -454,7 +458,7 @@ pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, cha
         let spec = format!("0:{a}");
         o = if reencode {
             let o = o.add_stream_map(StreamMap::new(spec).codec("aac"));
-            if channels.is_some_and(|c| c > 2) { o.set_audio_channels(2) } else { o }
+            if channels.is_some_and(|c| c > max_channels) { o.set_audio_channels(max_channels as i32) } else { o }
         } else {
             o.add_stream_map_with_copy(spec)
         };
@@ -610,11 +614,11 @@ mod tests {
 
     #[test]
     fn story_canvas_matches_core() {
-        assert_eq!(story_canvas(Some((1080, 1920)), 0), "1080:1920");
-        assert_eq!(story_canvas(Some((720, 1280)), 0), "720:1280");
-        assert_eq!(story_canvas(Some((1920, 1080)), 0), "1080:1920");
-        assert_eq!(story_canvas(Some((720, 1280)), 540), "540:960");
-        assert_eq!(story_canvas(None, 0), "1080:1920");
+        assert_eq!(story_canvas(Some((1080, 1920)), 0, STORY_CANVAS), "1080:1920");
+        assert_eq!(story_canvas(Some((720, 1280)), 0, STORY_CANVAS), "720:1280");
+        assert_eq!(story_canvas(Some((1920, 1080)), 0, STORY_CANVAS), "1080:1920");
+        assert_eq!(story_canvas(Some((720, 1280)), 540, STORY_CANVAS), "540:960");
+        assert_eq!(story_canvas(None, 0, STORY_CANVAS), "1080:1920");
     }
 
     #[test]

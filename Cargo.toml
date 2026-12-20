@@ -17,6 +17,8 @@ ez-ffmpeg = { version = "=0.20.0", features = ["static"] }
 ffmpeg-sys-next = "~9.1.1"
 # Only for the Frame type of ez-ffmpeg's frame filters (src/dovi.rs); the same version as ez-ffmpeg's.
 ffmpeg-next = "~9.1.0"
+# Downloads and uploads of /v1/media/run (signed URLs): blocking, rustls with the Mozilla roots built in.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [build-dependencies]
 pkg-config = "0.3"

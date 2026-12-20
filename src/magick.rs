@@ -34,7 +34,7 @@ extern "C" {
 include!(concat!(env!("OUT_DIR"), "/magick_consts.rs"));
 
 /// Starts ImageMagick in this (worker) process with the limits of the low-level ops (MMP_MAGICK_MEMORY_MB and
-/// MMP_MAGICK_MAP_MB). A `media::process` call sets its own limits with `set_limits`.
+/// MMP_MAGICK_MAP_MB). A `/v1/media/run` call sets its own limits with `set_limits`.
 pub fn init(memory_limit: u64, map_limit: u64) -> String {
     unsafe {
         MagickWandGenesis();

@@ -4,6 +4,44 @@ Each result names the commit of the binary that made it. Machine: one x86_64 dev
 CPUs, other work running at the same time (so wall times are only approximate). The media are the samples of
 `tests/samples/` unless the text says otherwise.
 
+## `/v1/media/run` against the calls it replaced (2026-12-20, branch `single-call`, base 17295e0)
+
+core's rules as one request (`tests/media_run.py`, the request of [media-run-core.md](media-run-core.md)) against
+`/v1/media/check` + `/v1/media/process` of an image built from 17295e0 (before any change of this work), on the
+same files, 3 workers each.
+
+**Test media** (`tests/make-media.sh`, 17 cases with edits, story, HEIC, alpha, CMYK, HDR): every optimal file,
+thumbnail and NSFW frame file the same bytes; the clean originals the same bytes (HEIC: the same JPEG). The NSFW
+frames of an animated WebP differ on purpose (sampled over its length, as core's `NsfwFrameExtractor` now does).
+
+**photoprism samples** (519 files, `SWEEP`):
+
+| Result | Files |
+|---|---|
+| Rejected by both, the same check (type 158; size, length, both: 1 each) | 161 |
+| Images done by both, every output the same bytes (JPEG 37, PNG/WebP 38, HEIC 14, GIF 2, animated GIF 2) | 93 |
+| Videos done by both, every output the same bytes | 114 |
+| The same, but the clean original differs from run to run in both (Matroska and WebM: random UIDs) | 68 |
+| The same, but an output differs from run to run (`bear-320x240-v_frag-vp9-cenc.mp4`, `bear-640x360-v_frag-cenc.mp4`: encrypted) | 2 |
+| Different in the sweep: `bear-320x240-live.webm` (WebM: its clean original also has random UIDs; see below) | 1 |
+| Videos that both fail | 78 |
+| Videos the old call answered `retry` (`PROBE_FAILED`), the new `failed`, `kind: media` | 2 |
+
+The sweep ended with one difference, `bear-320x240-live.webm`. Three runs of each call in a fresh 1-worker
+container: the new call gave A, A, A; the old call A, B, A. The old call's first result is the new one; its output
+depends on the jobs its worker ran before (see [decisions.md](decisions.md#known-gaps)). Not a difference of the
+new call.
+
+Before the `upscale` field of `frame`, the thumbnails of 15 videos narrower than 320 px differed (core scales them
+up; the new op did not).
+
+**Stores:** MinIO (S3 signatures checked) and fake-gcs-server 1.56.1 (signatures not checked), TLS from a test CA
+through `MMP_CA_FILE`: signed GET of the input, signed PUT of each output with its type, a signed `Content-Type`;
+403 for a bad and an expired signature, 404 for a missing object, `too_large` above `max_input_bytes`, an upload
+that fails after two others (`uploaded` lists them). No signed URL in the service logs. All 29 tests pass (with the
+step timeout, the call timeout (504, nothing left in the destination or `MMP_WORK_DIR`), 503,
+optional/required outputs and 400); `tests/e2e.sh` 33 of 33.
+
 ## Soak and leak test, random media (2026-12-07, 08d0628)
 
 7,500 random requests (1 to 3 ops each, 4 at a time) on 164 random files (70 videos in 8 containers and 15 codecs,
