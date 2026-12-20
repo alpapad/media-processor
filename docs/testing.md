@@ -8,13 +8,14 @@ CI yet (the repository has no remote): all tests run by hand.
 |---|---|---|---|
 | Unit tests (`cargo test`) | Filter strings match core's; square pixels; filter order; PQ curves and reshaping math | The `build` image | in the build |
 | `tests/e2e.sh` | Every op on known media, and the isolation (crash, memory, timeout, busy, caller gone, recycling) | The image, `mmp-cstack` | about 1 min |
+| `tests/media_run.py` | `/v1/media/run` with core's rules as a request: every check, the edits, the step time limit, 503, bad requests; signed URLs on MinIO (S3) and fake-gcs-server (GCS); with `OLD_IMAGE`, the same bytes as the calls it replaced; with `SWEEP`, that comparison on every file of a folder | The image, `tests/objstores.sh`, Python with `boto3` and `cryptography` | about 1 min; a sweep of the photoprism files about 40 min |
 | `tests/soak.py` | Leaks and crashes: thousands of random requests on random or real media | A running server | 20 min and more |
 | `tests/memory.py` | Peak memory and CPU of each op on each file | A running server, a media folder | about 30 min (550 files, 4 at a time) |
 | `tests/throughput.py` | Jobs per hour at several worker counts | The binary, a media folder, a quiet machine | about 25 min (40 files, 5 levels) |
 | `tests/verify.py` | Output quality on the most difficult files | A running server, `mmp-cstack` | 10–20 min |
 
-All Python test scripts use only the Python standard library. Run them with `python3 -I` when the media are
-downloaded files (untrusted data).
+The Python test scripts use only the Python standard library, except `media_run.py` (`boto3` signs the S3 URLs,
+`cryptography` the GCS URLs). Run them with `python3 -I` when the media are downloaded files (untrusted data).
 
 Results of the runs so far: [results.md](results.md).
 
@@ -35,7 +36,25 @@ release build.
 docker build -t media-processor . && docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media                 # test media, made with the cstack FFmpeg and Alpine's ImageMagick
 tests/e2e.sh media-processor /tmp/media # PORT=18086 by default
+tests/objstores.sh up /tmp/stores             # MinIO and fake-gcs-server with TLS, on the network mmp-objtest
+python3 tests/media_run.py media-processor /tmp/media /tmp/stores    # PORT=18397 by default
+tests/objstores.sh down
 ```
+
+`media_run.py` builds core's rules as a request (`python3 tests/media_run.py --core` prints it; it is the request of
+[media-run-core.md](media-run-core.md)). The parity tests need an image that still has the two calls that
+`/v1/media/run` replaced, for example the commit before their removal:
+
+```shell
+git worktree add /tmp/mmp-old 17295e0 && docker build -t media-processor:old /tmp/mmp-old
+OLD_IMAGE=media-processor:old python3 tests/media_run.py media-processor /tmp/media /tmp/stores
+SWEEP=/path/to/samples OLD_IMAGE=media-processor:old python3 -I tests/media_run.py media-processor /tmp/media /tmp/stores
+```
+
+A sweep calls both images on every file of the folder: the same answer (done, rejected with the same check, or
+failed) and the same bytes of every output; `sweep.txt` in the output folder has one line for each file. A file
+whose outputs differ is run again in both: outputs that change from run to run in either call are listed, not
+failed.
 
 `make-media.sh` makes small files with known traits: rotation 90, HLG, two audio streams, WMV, corrupted audio
 (`noisy.mp4`), EXIF orientation 6, HEIC, CMYK JPEG, PNG with alpha, animated GIF, GPS and chapter metadata.
@@ -151,7 +170,8 @@ samples needs about 5 GB for the files and 1–2 GB for the outputs.
 
 | Change | Run |
 |---|---|
-| Any Rust change | `docker build -t media-processor .` (runs the unit tests), then `tests/e2e.sh` |
+| Any Rust change | `docker build -t media-processor .` (runs the unit tests), then `tests/e2e.sh` and `tests/media_run.py` |
+| The media call (`src/run.rs`, `src/net.rs`, `src/rules.rs`, `src/clean.rs`) | the above, then a `SWEEP` of the photoprism samples against the last image (all files the same, see [results.md](results.md)) |
 | Filter strings, colour, scale, crop, pictures (`src/ff.rs`) | the above, then `tests/verify.py` on the samples; compare the failed checks with the last result in [results.md](results.md) |
 | Dolby Vision (`src/dovi.rs`, `src/dovi_shim.c`) | the above, then the profile 5 / profile 8.1 SSIM comparison of [results.md](results.md#dolby-vision-profile-5) |
 | Worker pool, limits, recycling (`src/server.rs`, `src/worker.rs`) | `tests/e2e.sh`, then `tests/soak.py` (at least 2,000 requests, no recycling) |

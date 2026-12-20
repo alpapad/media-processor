@@ -17,25 +17,7 @@ pub struct Request {
     pub ops: Vec<Op>,
 }
 
-/// Crop of core's VideoCrop, as fractions of the source (0..1).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Crop {
-    pub left: f64,
-    pub top: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-fn crf() -> u32 {
-    23
-}
-fn preset() -> String {
-    "veryfast".into()
-}
-fn yes() -> bool {
-    true
-}
+pub use crate::rules::{Crop, Trim};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -44,35 +26,34 @@ pub enum Op {
     Probe,
     /// core's `decodes`: decode one stream to the end (`-map <stream> -f null -`).
     Decodes { stream: String },
-    /// core's `transcodeToMp4`.
+    /// core's `transcodeToMp4` and `transcodeEditedToMp4` (with `crop` or `trim`). The caller's settings (CRF,
+    /// preset, cap) have no default here.
     TranscodeMp4 {
         output: String,
-        #[serde(default = "crf")]
         crf: u32,
-        #[serde(default = "preset")]
         preset: String,
-        #[serde(default = "yes")]
         include_audio: bool,
         /// Input stream index of the audio (core's audioStreamIndex). None: no audio.
         audio_stream: Option<u32>,
         /// 0 = no cap. core's maxHeight (a cap of the short side).
-        #[serde(default)]
         max_short_side: u32,
+        #[serde(default)]
+        crop: Option<Crop>,
+        #[serde(default)]
+        trim: Option<Trim>,
     },
     /// core's `transcodeStoryToMp4`.
     StoryMp4 {
         output: String,
         overlay: Option<String>,
         crop: Option<Crop>,
-        #[serde(default = "crf")]
         crf: u32,
-        #[serde(default = "preset")]
         preset: String,
-        #[serde(default = "yes")]
         include_audio: bool,
         audio_stream: Option<u32>,
-        #[serde(default)]
         max_short_side: u32,
+        #[serde(default)]
+        trim: Option<Trim>,
     },
     /// core's `remuxToMp4`.
     RemuxMp4 {
@@ -82,29 +63,28 @@ pub enum Op {
         reencode_audio: bool,
         audio_channels: Option<u32>,
     },
-    /// core's `makeVideoThumbnailPng`: frame at the cover time (or the last frame, or the first), width 320.
-    VideoThumbnail { output: String, cover_time_ms: Option<u64> },
+    /// core's `makeVideoThumbnailPng`: frame at the cover time (or the last frame, or the first), `width` wide
+    /// (core: 320).
+    VideoThumbnail { output: String, cover_time_ms: Option<u64>, width: u32 },
     /// core's `extractFirstFramePng`.
     FirstFrame { output: String },
     /// core's `transcodeAnimatedToWebp`.
     AnimatedWebp {
         output: String,
-        #[serde(default)]
+        /// 0 = the source width.
         width: u32,
-        #[serde(default = "quality")]
         quality: u32,
     },
     /// core's `transcodeImageToWebp`.
-    ImageWebp { output: String },
+    ImageWebp { output: String, quality: u32 },
     /// libvips: size, bands, alpha, EXIF orientation, loader (header only).
     VipsHeader,
     /// core's `vips thumbnail`.
     Thumbnail {
         output: String,
         width: u32,
-        #[serde(default)]
+        /// libvips save options, for example `Q=80,keep=none`.
         save: String,
-        #[serde(default)]
         import_srgb: bool,
     },
     /// core's ImageMagick fallback.
@@ -112,10 +92,6 @@ pub enum Op {
     TestCrash,
     TestSleep { secs: u64 },
     TestAlloc { mb: u64 },
-}
-
-fn quality() -> u32 {
-    75
 }
 
 impl Op {
@@ -151,7 +127,7 @@ impl Op {
             | Op::VideoThumbnail { output, .. }
             | Op::FirstFrame { output }
             | Op::AnimatedWebp { output, .. }
-            | Op::ImageWebp { output }
+            | Op::ImageWebp { output, .. }
             | Op::Thumbnail { output, .. }
             | Op::MagickNormalize { output, .. } => Some(output),
             _ => None,
@@ -166,7 +142,7 @@ impl Op {
             | Op::VideoThumbnail { output, .. }
             | Op::FirstFrame { output }
             | Op::AnimatedWebp { output, .. }
-            | Op::ImageWebp { output }
+            | Op::ImageWebp { output, .. }
             | Op::Thumbnail { output, .. }
             | Op::MagickNormalize { output, .. } => Some(output),
             _ => None,
@@ -230,7 +206,7 @@ fn inside_root(path: &Path, config: &Config) -> bool {
     config.root.as_ref().is_none_or(|root| path.starts_with(root))
 }
 
-fn check_input(path: &str, config: &Config) -> Result<String, String> {
+pub(crate) fn check_input(path: &str, config: &Config) -> Result<String, String> {
     if !Path::new(path).is_absolute() {
         return Err(format!("input {path}: not an absolute path"));
     }
@@ -244,7 +220,7 @@ fn check_input(path: &str, config: &Config) -> Result<String, String> {
     Ok(real.to_string_lossy().into_owned())
 }
 
-fn check_output(path: &str, config: &Config) -> Result<String, String> {
+pub(crate) fn check_output(path: &str, config: &Config) -> Result<String, String> {
     let p = Path::new(path);
     let name = p.file_name().and_then(|n| n.to_str()).ok_or(format!("output {path}: no file name"))?;
     if !p.is_absolute() || name.starts_with('.') {
@@ -266,12 +242,28 @@ pub fn temp_output(output: &str, pid: u32) -> PathBuf {
     p.with_file_name(format!(".mmp-{pid}-{name}"))
 }
 
-/// What the server sends a worker: the checked request and its time budget (for the worker's CPU limit).
+/// The kinds of job: the ops of `/v1/process`, and `/v1/media/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "request", rename_all = "snake_case")]
+pub enum Work {
+    Ops(Request),
+    Run(crate::run::RunRequest),
+}
+
+/// What the server sends a worker: the checked job and its time (for the worker's CPU limit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub timeout_secs: u64,
-    pub request: Request,
+    pub work: Work,
+}
+
+/// The paths of a `/v1/media/run` call made canonical and checked (inside MMP_ROOT).
+pub fn check_media_paths(work: &mut Work, config: &Config) -> Result<(), String> {
+    match work {
+        Work::Ops(_) => Ok(()),
+        Work::Run(r) => r.check_paths(config),
+    }
 }
 
 /// A worker also takes a bare request (from a shell: `echo '{"input":..}' | media-processor worker`).
@@ -283,12 +275,12 @@ pub enum Incoming {
 }
 
 impl Incoming {
-    pub fn into_parts(self) -> (Request, u64) {
+    pub fn into_parts(self) -> (Work, u64) {
         match self {
-            Incoming::Envelope(e) => (e.request, e.timeout_secs),
+            Incoming::Envelope(e) => (e.work, e.timeout_secs),
             Incoming::Request(r) => {
                 let secs = r.ops.iter().map(|o| o.timeout().as_secs()).sum();
-                (r, secs)
+                (Work::Ops(r), secs)
             }
         }
     }

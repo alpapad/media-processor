@@ -33,7 +33,8 @@ extern "C" {
 // MAP_RESOURCE, MEMORY_RESOURCE, UNDEFINED_FILTER, SRGB_COLORSPACE: read from the headers by build.rs.
 include!(concat!(env!("OUT_DIR"), "/magick_consts.rs"));
 
-/// Starts ImageMagick in this (worker) process with core's resource limits.
+/// Starts ImageMagick in this (worker) process with the limits of the low-level ops (MMP_MAGICK_MEMORY_MB and
+/// MMP_MAGICK_MAP_MB). A `/v1/media/run` call sets its own limits with `set_limits`.
 pub fn init(memory_limit: u64, map_limit: u64) -> String {
     unsafe {
         MagickWandGenesis();
@@ -41,6 +42,31 @@ pub fn init(memory_limit: u64, map_limit: u64) -> String {
         MagickSetResourceLimit(MAP_RESOURCE, map_limit);
         let mut number = 0usize;
         CStr::from_ptr(GetMagickVersion(&mut number)).to_string_lossy().into_owned()
+    }
+}
+
+/// The resource limits that the caller sends (core: memory and map 1 GiB on the command line; the policy file of
+/// its image: area 128 MP, width and height 20000 px, disk 2 GiB). ImageMagick refuses an image over them.
+pub fn set_limits(memory: u64, map: u64, area: u64, side: u64, disk: u64) {
+    unsafe {
+        MagickSetResourceLimit(MEMORY_RESOURCE, memory);
+        MagickSetResourceLimit(MAP_RESOURCE, map);
+        MagickSetResourceLimit(AREA_RESOURCE, area);
+        MagickSetResourceLimit(WIDTH_RESOURCE, side);
+        MagickSetResourceLimit(HEIGHT_RESOURCE, side);
+        MagickSetResourceLimit(DISK_RESOURCE, disk);
+    }
+}
+
+/// core's MagickRunner.sniffCoder: the coder prefix for the input (`heic:`, `avif:`, `jpeg:`, `png:`), so
+/// ImageMagick uses the right decoder. None for a generic HEIF or a type it does not map: the raw path.
+pub fn coder(head: &[u8]) -> Option<&'static str> {
+    match crate::rules::sniff_type(head)? {
+        "image/heic" => Some("heic"),
+        "image/avif" => Some("avif"),
+        "image/jpeg" => Some("jpeg"),
+        "image/png" => Some("png"),
+        _ => None,
     }
 }
 
@@ -70,8 +96,15 @@ fn check(ok: MagickBool, wand: &WandGuard, what: &str) -> Result<(), String> {
 }
 
 /// Upright, at most `cap` x `cap` (never upscaled), sRGB, no metadata. The output format comes from its extension.
+/// The input is read with core's coder prefix (`coder`), when the file has a known type.
 pub fn normalize(input: &str, output: &str, cap: usize, jpeg_size_hint: Option<&str>) -> Result<Value, String> {
-    let c_input = CString::new(input).map_err(|_| "input has a zero byte")?;
+    let mut head = [0u8; 64];
+    let n = std::fs::File::open(input).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    let spec = match coder(&head[..n]) {
+        Some(c) => format!("{c}:{input}"),
+        None => input.to_string(),
+    };
+    let c_input = CString::new(spec).map_err(|_| "input has a zero byte")?;
     let c_output = CString::new(output).map_err(|_| "output has a zero byte")?;
     let wand = WandGuard(unsafe { NewMagickWand() });
     if let Some(hint) = jpeg_size_hint {

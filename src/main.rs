@@ -6,12 +6,16 @@
 //!   media-processor worker    a worker: one job per line on stdin, one result per line on stdout
 //!   media-processor version   library versions
 
+mod clean;
 mod config;
 mod dovi;
 mod ff;
 mod job;
 mod logcap;
 mod magick;
+mod net;
+mod rules;
+mod run;
 mod server;
 mod vips;
 mod worker;

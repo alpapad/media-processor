@@ -3,6 +3,12 @@
 An HTTP service that converts and inspects media files: probe videos, transcode to MP4, make 9:16 story videos,
 remux, take video thumbnails, make animated WebP, and make image thumbnails and normalized images.
 
+The caller's main API is **one call for each upload**, `POST /v1/media/run` ([docs/media-api.md](docs/media-api.md)):
+the service downloads the file (a signed URL, or a path), checks it, makes every output, uploads them (signed URLs,
+or paths) and answers once. Every rule is in the request: the plans by type, the limits, the edits, the outputs and
+their settings. The service has no business rule; core's rules as a request are in
+[docs/media-run-core.md](docs/media-run-core.md). `POST /v1/process` is the low-level op API below.
+
 **FFmpeg 8.1.4, libvips 8.18.2 and ImageMagick 7.1.2 are linked into one static executable** (`static-pie`, musl).
 The container image is `FROM scratch` with that one file: no shared libraries, no shell, no other programs.
 
@@ -68,8 +74,9 @@ curl -s localhost:8086/v1/process -H 'content-type: application/json' -d '{
   "input": "/data/my-video.mov",
   "ops": [
     {"op": "probe"},
-    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "audio_stream": 1, "max_short_side": 720},
-    {"op": "video_thumbnail", "output": "/data/out/thumb.png", "cover_time_ms": 1500}
+    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "crf": 23, "preset": "veryfast",
+     "include_audio": true, "audio_stream": 1, "max_short_side": 720},
+    {"op": "video_thumbnail", "output": "/data/out/thumb.png", "cover_time_ms": 1500, "width": 320}
   ]}'
 ```
 
@@ -114,7 +121,8 @@ read and write inside one folder.
 
 | Method and path | Use |
 |---|---|
-| `POST /v1/process` | Run one job. Body: a JSON request (at most 1 MB). |
+| `POST /v1/media/run` | One file, one call: the checks, every output and the uploads, with every rule in the request. See [docs/media-api.md](docs/media-api.md). |
+| `POST /v1/process` | Run one job of ops. Body: a JSON request (at most 1 MB). |
 | `GET /health` | Liveness and state: `{"ok": true, "version", "pid", "busy", "max_workers", "workers": [{"pid", "last": {"jobs", "rss_kb", "threads", "fds"}}]}` |
 | `GET /metrics` | Prometheus metrics. See [Monitoring](#monitoring). |
 
@@ -125,8 +133,9 @@ read and write inside one folder.
   "input": "/data/in/video.mov",
   "ops": [
     {"op": "probe"},
-    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "audio_stream": 1, "max_short_side": 1080},
-    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500}
+    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "crf": 23, "preset": "veryfast", "include_audio": true,
+     "audio_stream": 1, "max_short_side": 1080},
+    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500, "width": 320}
   ]
 }
 ```
@@ -142,22 +151,24 @@ Rules (a broken rule gives 400):
   op in the same request. An existing file is replaced.
 - **The output format comes from the file extension** (`.mp4`, `.png`, `.webp`, `.jpg`, ...).
 - Unknown fields are an error. A misspelt field name never goes through silently.
+- **The caller's settings have no default** (CRF, preset, widths, quality, save options): a missing one is a 400.
+  The tables mark the fields that can be left out as "optional".
 
 Time limit of a request: the sum of the limits of its ops (in the tables below), at most `MMP_MAX_TIMEOUT_SECS`.
 
 ### Video ops
 
-| op | Does | Fields (default) | Limit |
+| op | Does | Fields | Limit |
 |---|---|---|---|
 | `probe` | Reads the container and all streams | — | 15 s |
 | `decodes` | Decodes one stream to the end. Result: `decodes` (true or false) and `error`. The op itself stays `ok` | `stream`: FFmpeg stream specifier, for example `0:a:0` | 5 min |
-| `transcode_mp4` | MP4: H.264 + AAC | `output`; `crf` (23); `preset` (`veryfast`); `include_audio` (true); `audio_stream` (none = no audio); `max_short_side` (0 = no limit) | 20 min |
-| `story_mp4` | 9:16 story MP4, with an optional crop and a PNG overlay | as `transcode_mp4`, plus `overlay` (path of a PNG) and `crop` | 20 min |
-| `remux_mp4` | MP4 by stream copy (no video re-encode) | `output`; `audio_stream` (none); `reencode_audio` (false); `audio_channels` (none) | 5 min |
-| `video_thumbnail` | PNG, 320 pixels wide | `output`; `cover_time_ms` (none = first frame) | 2 min |
+| `transcode_mp4` | MP4: H.264 + AAC | `output`; `crf`; `preset`; `include_audio`; `max_short_side` (0 = no limit); `audio_stream` (optional; none = no audio); `crop`, `trim` (optional) | 20 min |
+| `story_mp4` | 9:16 story MP4, with an optional crop and a PNG overlay | as `transcode_mp4`, plus `overlay` (optional, path of a PNG) | 20 min |
+| `remux_mp4` | MP4 by stream copy (no video re-encode) | `output`; `audio_stream`, `reencode_audio`, `audio_channels` (all optional) | 5 min |
+| `video_thumbnail` | PNG, `width` pixels wide | `output`; `width`; `cover_time_ms` (optional; none = first frame) | 2 min |
 | `first_frame` | PNG of the first frame, full size | `output` | 2 min |
-| `animated_webp` | Animated WebP from an animated GIF or a short video | `output`; `width` (0 = source width); `quality` (75) | 5 min |
-| `image_webp` | WebP from an image, with FFmpeg | `output` | 2 min |
+| `animated_webp` | Animated WebP from an animated GIF or a short video | `output`; `width` (0 = source width); `quality` | 5 min |
+| `image_webp` | WebP from an image, with FFmpeg | `output`; `quality` | 2 min |
 
 **`probe`** result:
 
@@ -231,10 +242,10 @@ input of this op (FFmpeg cannot decode it).
 
 ### Image ops
 
-| op | Library | Does | Fields (default) | Limit |
+| op | Library | Does | Fields | Limit |
 |---|---|---|---|---|
 | `vips_header` | libvips | Reads the image header | — | 15 s |
-| `thumbnail` | libvips | Shrinks to a width, auto-rotates, converts to sRGB | `output`; `width`; `save` (save options, for example `Q=80,strip`); `import_srgb` (false) | 2 min |
+| `thumbnail` | libvips | Shrinks to a width, auto-rotates, converts to sRGB | `output`; `width`; `save` (save options, for example `Q=80,keep=none`; can be empty); `import_srgb` | 2 min |
 | `magick_normalize` | ImageMagick | Reads, auto-orients, shrinks into a square box, sRGB, strips metadata, writes | `output`; `cap` (box size in pixels); `jpeg_size` (read hint for big JPEGs, for example `"4096x4096"`) | 2 min |
 
 - **`vips_header`** result: `width`, `height`, `bands`, `has_alpha`, `orientation` (EXIF, or null), `loader`.
@@ -312,11 +323,13 @@ Example of a failed op (`audio_stream` names a stream that does not exist):
 |---|---|---|
 | 200 | The job ran. | Check `ok` and each `results[].ok`. |
 | 400 | Bad JSON, an unknown field, a bad or missing path, a path outside `MMP_ROOT`, 0 or more than 16 ops, a duplicate output. `error` says what. | Fix the request. Do not retry. |
-| 500 | The worker died: a crash, out of memory (often SIGSEGV or SIGABRT), or the CPU-time limit (SIGXCPU). `error` names the signal; `log` has the last lines of the worker's error output. | The input is probably too big or damaged. Retry at most once. |
+| 500 | The worker died: a crash, out of memory (often SIGSEGV or SIGABRT), or the CPU-time limit (SIGXCPU; a backstop at the time limit × the CPUs + 30 s). `error` names the signal; `log` has the last lines of the worker's error output. | The input is probably too big or damaged. Retry at most once. |
 | 503 | All workers are busy. Header `Retry-After: 1`. | Retry after a short wait (with backoff), or send to another replica. |
 | 504 | The job went past its time limit, and the worker was killed. | Do not retry the same job without a change (it will time out again). |
 
-The 500 and 504 bodies have `"ok": false`, `error`, `pid` and `elapsed_ms`, and no `results`. Outputs of ops that
+The 500 and 504 bodies have `"ok": false`, `error`, `pid` and `elapsed_ms`, and no `results`. Every non-200 body
+also has `status` (`bad_request` for a 400, `retry` for the others) and `retryable`; a 500 has `reason:
+"WORKER_DIED"` and a 504 `reason: "TIMEOUT"`. Outputs of ops that
 completed before the failure stay on disk; the temporary file of the op that was running is removed.
 
 ---
@@ -350,8 +363,10 @@ Environment variables:
 | `MMP_WORKER_MEMORY_MB` | `3072` | Memory limit of each worker (address space, `RLIMIT_AS`). 0 = no limit. |
 | `MMP_WORKER_MAX_JOBS` | `500` | A worker is replaced after this many jobs. 0 = never. |
 | `MMP_WORKER_MAX_RSS_MB` | `1024` | A worker is replaced when its memory after a job is above this. 0 = never. |
-| `MMP_MAX_TIMEOUT_SECS` | `1800` | Upper limit of the time of one request. |
+| `MMP_MAX_TIMEOUT_SECS` | `3600` | Upper limit of the time of one request (`time_limit_seconds` of a media call). |
 | `MMP_MAGICK_MEMORY_MB`, `MMP_MAGICK_MAP_MB` | `256`, `512` | ImageMagick memory limits. |
+| `MMP_WORK_DIR` | `TMPDIR` (`/tmp`) | The work folders of `/v1/media/run`: the downloaded input and the outputs before their upload. Size it for the largest input plus its outputs, for each worker. |
+| `MMP_CA_FILE` | none | A PEM file of root certificates that replaces the built-in Mozilla roots, for a private CA. Put the public roots in it too when both are needed. |
 | `MMP_TEST_OPS` | `0` | `1` turns on the test ops `test_crash`, `test_sleep` (`secs`) and `test_alloc` (`mb`). For tests only. |
 
 ---
@@ -454,9 +469,6 @@ echo '{"input":"/data/a.mp4","ops":[{"op":"probe"}]}' \
 ## Limits and known problems
 
 - **No authentication**, and files only by path (no HTTP upload or download, no presigned URLs).
-- **Long jobs can stop early.** The CPU-time limit of a job is its time limit × `MMP_WORKER_THREADS` + 30 s, but a
-  job uses more cores than that. A long 4K transcode can stop with a 500 after about 10 minutes, before its
-  20-minute limit.
 - **8K at full size** (transcode with no `max_short_side`, `first_frame`) of HDR sources needs more than 3 GB and fails
   with a memory error. A transcode to 1080 of the same files works.
 - **Dolby Vision profile 5 is slow**: about 5 × the video length for 1080p. A 1080p profile 5 video longer than about
@@ -512,6 +524,9 @@ Run the tests:
 docker build --target cstack -t mmp-cstack .
 tests/make-media.sh /tmp/media                      # small test files with known traits
 tests/e2e.sh media-processor /tmp/media             # every op, plus crash, memory, timeout and busy handling
+tests/objstores.sh up /tmp/stores                   # MinIO and a GCS fake, with TLS
+python3 tests/media_run.py media-processor /tmp/media /tmp/stores   # /v1/media/run with signed URLs
+tests/objstores.sh down
 ```
 
 Soak (leak) test, memory test, throughput test and output-quality check: [docs/testing.md](docs/testing.md).

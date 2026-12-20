@@ -9,7 +9,7 @@ use ez_ffmpeg::{FfmpegContext, Input, Output, StreamMap};
 use ffmpeg_sys_next as sys;
 use serde_json::{json, Map, Value};
 
-use crate::job::Crop;
+use crate::rules::{Crop, Trim};
 
 // ---------------------------------------------------------------- probe
 
@@ -240,22 +240,23 @@ fn short_edge_cap(max: u32) -> String {
     format!("scale=w=if(lte(iw\\,ih)\\,{w}\\,-2):h=if(lte(iw\\,ih)\\,-2\\,{h})")
 }
 
-const STORY_W: i64 = 1080;
-const STORY_H: i64 = 1920;
+/// core's story frame, for the `story` op of `/v1/process` (`/v1/media/run` takes the canvas from the request).
+pub const STORY_CANVAS: (i64, i64) = (1080, 1920);
 
 fn even_at_least_two(v: i64) -> i64 {
     (v - v % 2).max(2)
 }
 
-/// core's storyCanvas.
-fn story_canvas(display: Option<(i64, i64)>, max_short_side: u32) -> String {
-    let cap = if max_short_side > 0 { STORY_W.min(max_short_side as i64) } else { STORY_W };
+/// core's storyCanvas, for a canvas of `cw × ch`: at most `cw` wide (and `max_short_side`), not wider than the
+/// video needs.
+fn story_canvas(display: Option<(i64, i64)>, max_short_side: u32, (cw, ch): (i64, i64)) -> String {
+    let cap = if max_short_side > 0 { cw.min(max_short_side as i64) } else { cw };
     let fitted = match display {
-        Some((w, h)) => w.max(h * STORY_W / STORY_H),
+        Some((w, h)) => w.max(h * cw / ch),
         None => cap,
     };
     let w = even_at_least_two(cap.min(fitted));
-    let h = even_at_least_two(w * STORY_H / STORY_W);
+    let h = even_at_least_two(w * ch / cw);
     format!("{w}:{h}")
 }
 
@@ -289,9 +290,33 @@ pad={frame}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"
 
 // ---------------------------------------------------------------- conversions
 
+/// The start of the error text of a step that ran past its time limit (see `set_deadline`).
+pub const TIMEOUT: &str = "timeout:";
+
+thread_local! {
+    static DEADLINE: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The end of the time of the next FFmpeg runs of this thread (an output of `/v1/media/run`), or None. A run that is
+/// still busy then is stopped, and its error starts with TIMEOUT. The worker exits after such a job, so no FFmpeg
+/// thread of the stopped run stays.
+pub fn set_deadline(secs: Option<u64>) {
+    DEADLINE.with(|d| d.set(secs.map(|s| (std::time::Instant::now() + std::time::Duration::from_secs(s), s))));
+}
+
 fn run(ctx: ez_ffmpeg::error::Result<FfmpegContext>) -> Result<(), String> {
     let ctx = ctx.map_err(|e| format!("setup: {e}"))?;
     let scheduler = ctx.start().map_err(|e| format!("start: {e}"))?;
+    let Some((deadline, secs)) = DEADLINE.with(|d| d.get()) else {
+        return scheduler.wait().map_err(|e| format!("ffmpeg: {e}"));
+    };
+    while !scheduler.is_ended() {
+        if std::time::Instant::now() >= deadline {
+            scheduler.abort();
+            return Err(format!("{TIMEOUT} the step took longer than {secs} s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     scheduler.wait().map_err(|e| format!("ffmpeg: {e}"))
 }
 
@@ -305,6 +330,7 @@ fn h264_output(out: &str, crf: u32, preset: &str, threads: u32) -> Output {
         .set_video_codec_opt("color_primaries", "bt709")
         .set_video_codec_opt("color_trc", "bt709")
         .set_video_codec_opt("colorspace", "bt709")
+        .set_video_codec_opt("color_range", "tv")
         .set_pix_fmt("yuv420p")
         .set_format_opt("movflags", "+faststart")
         .disable_auto_copy_metadata()
@@ -327,8 +353,23 @@ fn video_tags(probe: &Value) -> (String, String, String, Option<(i64, i64)>) {
         // The frame filter makes them BT.2020 PQ before the filter graph.
         return ("bt2020nc".into(), "bt2020".into(), "smpte2084".into(), display);
     }
+    if is_grey(probe) {
+        // Not in core: a grey frame has no colour matrix after FFmpeg's conversion to YUV, so `colorspace=bt709`
+        // fails ("Unsupported input colorspace 2"). An empty matrix gives core's other filter, which sets the input
+        // tags itself (`iall=bt709`).
+        return (String::new(), s("color_primaries"), s("color_transfer"), display);
+    }
     (s("color_space"), s("color_primaries"), s("color_transfer"), display)
 }
+
+fn is_grey(probe: &Value) -> bool {
+    probe["video"]["pix_fmt"].as_str().is_some_and(|p| p.starts_with("gray") || p.starts_with("ya"))
+}
+
+/// After the colour filter: limited range and 8-bit 4:2:0. Not in core: core's colour filter keeps the range of
+/// the input, so a full-range source gave a full-range output (`yuvj420p`), which some players show with wrong
+/// levels. `scale` converts the levels; it does nothing when the frame is already limited-range yuv420p.
+const LIMITED_420: &str = "scale=out_range=tv,format=yuv420p";
 
 pub struct Encode<'a> {
     pub crf: u32,
@@ -337,23 +378,47 @@ pub struct Encode<'a> {
     pub audio_stream: Option<u32>,
     pub max_short_side: u32,
     pub threads: u32,
+    /// Only this span of the input (core's VideoTrim input options: video and audio are cut alike).
+    pub trim: Option<Trim>,
+    /// The story frame (`story_mp4` only): width and height of its shape.
+    pub canvas: (i64, i64),
 }
 
-pub fn transcode_mp4(input: &str, out: &str, e: &Encode) -> Result<Value, String> {
+/// `open_video` with core's trim: `-ss start -t span` as input options.
+fn open_trimmed(path: &str, probe: &Value, trim: Option<Trim>) -> Input {
+    let input = open_video(path, probe);
+    match trim {
+        Some(t) => input
+            .set_start_time_us(t.start_ms as i64 * 1000)
+            .set_recording_time_us((t.end_ms - t.start_ms) as i64 * 1000),
+        None => input,
+    }
+}
+
+/// core's EVEN_SIDES_FILTER, for a crop when there is no cap.
+const EVEN_SIDES: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+
+/// core's transcodeToMp4 and transcodeEditedToMp4 (`crop`: the part of the upright picture to keep).
+pub fn transcode_mp4(input: &str, out: &str, e: &Encode, crop: Option<Crop>) -> Result<Value, String> {
     let probe = probe(input)?;
     let (space, primaries, transfer, _) = video_tags(&probe);
-    // Changed from core (colour, then cap): square pixels and the cap first, so the colour filter gets an even
-    // size and works on the small frame (an 8K source is converted at 1080p, not at 8K).
+    // Changed from core (crop, colour, then cap): square pixels, the crop and the cap first, so the colour filter
+    // gets an even size and works on the small frame (an 8K source is converted at 1080p, not at 8K).
     let mut vf = square_pixels(&probe, true);
+    if let Some(c) = crop {
+        vf = format!("{vf},{}", c.ffmpeg_filter());
+    }
     if e.max_short_side > 0 {
         vf = format!("{vf},{}", short_edge_cap(e.max_short_side));
+    } else if crop.is_some() {
+        vf = format!("{vf},{EVEN_SIDES}");
     }
-    vf = format!("{vf},{}", color_filter(&space, &primaries, &transfer));
+    vf = format!("{vf},{},{LIMITED_420}", color_filter(&space, &primaries, &transfer));
     let mut o = h264_output(out, e.crf, e.preset, e.threads).add_stream_map("0:v:0").set_video_filter(vf.clone());
     if let (true, Some(a)) = (e.include_audio, e.audio_stream) {
         o = o.add_stream_map(StreamMap::new(format!("0:{a}")).codec("aac"));
     }
-    run(FfmpegContext::builder().input(open_video(input, &probe)).output(o).build())?;
+    run(FfmpegContext::builder().input(open_trimmed(input, &probe, e.trim)).output(o).build())?;
     has_video(out)?;
     Ok(json!({ "filter": vf, "dolby_vision_p5": dovi_p5(&probe) }))
 }
@@ -362,9 +427,9 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
     let probe = probe(input)?;
     let (space, primaries, transfer, display) = video_tags(&probe);
     let color = color_filter(&space, &primaries, &transfer);
-    let frame = story_canvas(display, e.max_short_side);
+    let frame = story_canvas(display, e.max_short_side, e.canvas);
     let graph = story_graph(&square_pixels(&probe, false), color, &frame, crop, overlay.is_some());
-    let mut b = FfmpegContext::builder().input(open_video(input, &probe));
+    let mut b = FfmpegContext::builder().input(open_trimmed(input, &probe, e.trim));
     if let Some(png) = overlay {
         b = b.input(Input::from(png));
     }
@@ -377,16 +442,23 @@ pub fn story_mp4(input: &str, overlay: Option<&str>, crop: Option<Crop>, out: &s
     Ok(json!({ "canvas": frame, "filter_complex": graph }))
 }
 
-pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, channels: Option<u32>) -> Result<Value, String> {
+/// The MP4 muxer writes the Dolby Vision configuration record (dvcC/dvvC) of a copied stream only at this
+/// compliance level. Without the record, a copied profile 5 stream is no longer known as Dolby Vision, and its
+/// colours are wrong (IPT shown as YUV).
+const KEEP_DOVI_STRICT: &str = "unofficial";
+
+/// `reencode`: the audio to AAC, mixed down to `max_channels` when `channels` is more.
+pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, channels: Option<u32>, max_channels: u32) -> Result<Value, String> {
     let mut o = Output::from(out)
         .add_stream_map_with_copy("0:v:0")
         .set_format_opt("movflags", "+faststart")
+        .set_format_opt("strict", KEEP_DOVI_STRICT)
         .disable_auto_copy_metadata();
     if let Some(a) = audio {
         let spec = format!("0:{a}");
         o = if reencode {
             let o = o.add_stream_map(StreamMap::new(spec).codec("aac"));
-            if channels.is_some_and(|c| c > 2) { o.set_audio_channels(2) } else { o }
+            if channels.is_some_and(|c| c > max_channels) { o.set_audio_channels(max_channels as i32) } else { o }
         } else {
             o.add_stream_map_with_copy(spec)
         };
@@ -396,14 +468,17 @@ pub fn remux_mp4(input: &str, out: &str, audio: Option<u32>, reencode: bool, cha
     Ok(json!({}))
 }
 
-/// Square pixels and the HDR tonemap (picture_filter), then core's `scale=320:-1` when `scale`.
-fn cut_frame(input: &str, probe: &Value, out: &str, seek_us: Option<i64>, scale: bool, one_frame: bool) -> Result<bool, String> {
+/// Square pixels and the HDR tonemap (picture_filter), then core's `scale=<width>:-1` when `width` is set.
+fn cut_frame(input: &str, probe: &Value, out: &str, seek_us: Option<i64>, width: Option<u32>, one_frame: bool) -> Result<bool, String> {
     let vf = picture_filter(probe);
     let mut i = open_video(input, probe);
     if let Some(us) = seek_us {
         i = i.set_start_time_us(us);
     }
-    let vf = if scale { format!("{vf},scale=320:-1") } else { vf };
+    let vf = match width {
+        Some(w) => format!("{vf},scale={w}:-1"),
+        None => vf,
+    };
     let mut o = Output::from(out).add_stream_map("0:v:0").set_format_opt("update", "1").set_video_filter(vf);
     if one_frame {
         o = o.set_max_video_frames(1);
@@ -422,22 +497,23 @@ fn picture_filter(probe: &Value) -> String {
     }
 }
 
-pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Result<Value, String> {
+pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>, width: u32) -> Result<Value, String> {
     let probe = probe(input)?;
+    let w = Some(width);
     if let Some(ms) = cover_time_ms.filter(|ms| *ms > 0) {
-        match cut_frame(input, &probe, out, Some(ms as i64 * 1000), true, true) {
+        match cut_frame(input, &probe, out, Some(ms as i64 * 1000), w, true) {
             Ok(true) => return Ok(json!({ "frame": "cover" })),
             Ok(false) => {
                 // core: -sseof -1 with -update 1, so the last frame of the last second stays.
                 let last_second = probe["duration_seconds"].as_f64().map(|d| ((d - 1.0).max(0.0) * 1e6) as i64);
-                if cut_frame(input, &probe, out, last_second, true, false).unwrap_or(false) {
+                if cut_frame(input, &probe, out, last_second, w, false).unwrap_or(false) {
                     return Ok(json!({ "frame": "last" }));
                 }
             }
             Err(e) => log::warn!(target: "mmp", "cover frame failed, using the first frame: {e}"),
         }
     }
-    if cut_frame(input, &probe, out, None, true, true)? {
+    if cut_frame(input, &probe, out, None, w, true)? {
         Ok(json!({ "frame": "first" }))
     } else {
         Err("ffmpeg produced an empty thumbnail".into())
@@ -445,7 +521,7 @@ pub fn video_thumbnail(input: &str, out: &str, cover_time_ms: Option<u64>) -> Re
 }
 
 pub fn first_frame(input: &str, out: &str) -> Result<Value, String> {
-    if cut_frame(input, &probe(input)?, out, None, false, true)? {
+    if cut_frame(input, &probe(input)?, out, None, None, true)? {
         Ok(json!({}))
     } else {
         Err("ffmpeg produced an empty frame".into())
@@ -468,9 +544,9 @@ pub fn animated_webp(input: &str, out: &str, width: u32, quality: u32) -> Result
     Ok(json!({}))
 }
 
-/// core's transcodeImageToWebp: `-c:v libwebp -q:v 80`.
-pub fn image_webp(input: &str, out: &str) -> Result<Value, String> {
-    let o = Output::from(out).add_stream_map("0:v:0").set_video_codec("libwebp").set_video_qscale(80);
+/// core's transcodeImageToWebp: `-c:v libwebp -q:v <quality>` (core: 80).
+pub fn image_webp(input: &str, out: &str, quality: u32) -> Result<Value, String> {
+    let o = Output::from(out).add_stream_map("0:v:0").set_video_codec("libwebp").set_video_qscale(quality as i32);
     run(FfmpegContext::builder().input(open(input)).output(o).build())?;
     Ok(json!({}))
 }
@@ -480,6 +556,48 @@ pub fn decodes(input: &str, stream: &str) -> Result<Value, String> {
     let o = Output::from("-").set_format("null").add_stream_map(stream.to_string());
     let r = run(FfmpegContext::builder().input(open(input)).output(o).build());
     Ok(json!({ "decodes": r.is_ok(), "error": r.err() }))
+}
+
+/// core's NsfwFrameExtractor.decode: `[-ss seek] -i in -vf <filter> -frames:v n -f rawvideo -pix_fmt rgb24`.
+/// The bytes written (0 when FFmpeg found no frame).
+pub fn raw_frames(input: &str, seek_s: Option<f64>, filter: &str, max_frames: u32, out: &str) -> Result<u64, String> {
+    let mut i = open(input);
+    if let Some(s) = seek_s {
+        i = i.set_start_time_us((s * 1e6) as i64);
+    }
+    let o = Output::from(out)
+        .add_stream_map("0:v:0")
+        .set_format("rawvideo")
+        .set_video_codec("rawvideo")
+        .set_pix_fmt("rgb24")
+        .set_video_filter(filter.to_string())
+        .set_max_video_frames(max_frames as i64);
+    run(FfmpegContext::builder().input(i).output(o).build())?;
+    Ok(std::fs::metadata(out).map(|m| m.len()).unwrap_or(0))
+}
+
+/// The clean original of a video: every video and audio stream copied into the same container type (the format
+/// comes from the extension of `out`), with no container or stream metadata (GPS, device, dates), no chapters,
+/// and no data, subtitle or attachment streams (an iPhone keeps a location track in a data stream). The display
+/// matrix (rotation) is side data of the stream, so it stays.
+pub fn clean_video(input: &str, out: &str, probe: &Value) -> Result<Value, String> {
+    let mut o = Output::from(out).disable_auto_copy_metadata().set_format_opt("strict", KEEP_DOVI_STRICT);
+    let mut kept = Vec::new();
+    for s in probe["streams"].as_array().into_iter().flatten() {
+        if matches!(s["type"].as_str(), Some("video" | "audio")) {
+            let index = s["index"].as_u64().unwrap_or(0);
+            o = o.add_stream_map_with_copy(format!("0:{index}"));
+            kept.push(index);
+        }
+    }
+    if kept.is_empty() {
+        return Err("no video or audio stream".into());
+    }
+    if out.ends_with(".mp4") || out.ends_with(".mov") || out.ends_with(".m4v") || out.ends_with(".3gp") {
+        o = o.set_format_opt("movflags", "+faststart");
+    }
+    run(FfmpegContext::builder().input(open(input)).output(o).build())?;
+    Ok(json!({ "streams": kept }))
 }
 
 #[cfg(test)]
@@ -496,11 +614,11 @@ mod tests {
 
     #[test]
     fn story_canvas_matches_core() {
-        assert_eq!(story_canvas(Some((1080, 1920)), 0), "1080:1920");
-        assert_eq!(story_canvas(Some((720, 1280)), 0), "720:1280");
-        assert_eq!(story_canvas(Some((1920, 1080)), 0), "1080:1920");
-        assert_eq!(story_canvas(Some((720, 1280)), 540), "540:960");
-        assert_eq!(story_canvas(None, 0), "1080:1920");
+        assert_eq!(story_canvas(Some((1080, 1920)), 0, STORY_CANVAS), "1080:1920");
+        assert_eq!(story_canvas(Some((720, 1280)), 0, STORY_CANVAS), "720:1280");
+        assert_eq!(story_canvas(Some((1920, 1080)), 0, STORY_CANVAS), "1080:1920");
+        assert_eq!(story_canvas(Some((720, 1280)), 540, STORY_CANVAS), "540:960");
+        assert_eq!(story_canvas(None, 0, STORY_CANVAS), "1080:1920");
     }
 
     #[test]

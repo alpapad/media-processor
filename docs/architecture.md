@@ -160,7 +160,7 @@ Limits (from the code):
 | RPU with no display-management metadata | Not verified. FFmpeg's fix for the default matrix in that case (commit 5986d30314) is not in n8.1.4. |
 | Enhancement layer, NLQ | Not done. Profile 5 has no enhancement layer. |
 | Chroma | Upsampled by nearest sample before the conversion (libplacebo interpolates). |
-| Cost | Measured on a 30 s 1080p clip: 149 s wall and 373 s CPU, against 42 s and 171 s for the same clip as profile 8.1. Inferred: the CPU budget of a transcode (20 min × 2 threads + 30 s = 2,430 s) ends after about 3 min of 1080p profile 5 video (SIGXCPU, 500), and the time limit after about 4 min; a 4K video about 4 times less. |
+| Cost | Measured on a 30 s 1080p clip: 149 s wall and 373 s CPU, against 42 s and 171 s for the same clip as profile 8.1. The CPU budget is now wall time × CPUs + 30 s, so the step time limit (`time_limits.transcode`) stops a long profile 5 video first: inferred, after about 4 min of 1080p video at a 20 min limit (4.6 s of wall time for each second of video). |
 
 ## Threads
 

@@ -24,6 +24,10 @@ pub struct Config {
     pub magick_map_mb: u64,
     /// Adds test_crash, test_sleep and test_alloc, to show the isolation.
     pub test_ops: bool,
+    /// The work folders of `/v1/media/run` (the downloads and the outputs before the upload).
+    pub work_dir: PathBuf,
+    /// A PEM file of root certificates instead of the built-in Mozilla roots (a private CA).
+    pub ca_file: Option<String>,
 }
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -38,10 +42,14 @@ fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 impl Config {
     pub fn from_env() -> Config {
+        Config::read()
+    }
+
+    fn read() -> Config {
         Config {
             listen: var("MMP_LISTEN", "0.0.0.0:8086".to_string()),
             max_workers: var("MMP_MAX_WORKERS", 4usize).max(1),
-            max_timeout_secs: var("MMP_MAX_TIMEOUT_SECS", 1800u64).max(1),
+            max_timeout_secs: var("MMP_MAX_TIMEOUT_SECS", 3600u64).max(1),
             worker_memory_mb: var("MMP_WORKER_MEMORY_MB", 3072u64),
             worker_threads: var("MMP_WORKER_THREADS", 2u32).max(1),
             root: std::env::var("MMP_ROOT")
@@ -53,6 +61,12 @@ impl Config {
             magick_memory_mb: var("MMP_MAGICK_MEMORY_MB", 256u64),
             magick_map_mb: var("MMP_MAGICK_MAP_MB", 512u64),
             test_ops: var("MMP_TEST_OPS", 0u8) == 1,
+            work_dir: std::env::var("MMP_WORK_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+            ca_file: std::env::var("MMP_CA_FILE").ok().filter(|v| !v.trim().is_empty()),
         }
     }
 }

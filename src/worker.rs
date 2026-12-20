@@ -12,7 +12,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::config::Config;
-use crate::job::{temp_output, Incoming, Op, Request};
+use crate::job::{temp_output, Incoming, Op, Request, Work};
 use crate::{ff, logcap, magick, vips};
 
 struct Libraries {
@@ -63,25 +63,56 @@ pub fn main(config: &Config) -> ! {
         logcap::take(); // nothing from an earlier job
         let mut body = match serde_json::from_str::<Incoming>(&line) {
             Ok(incoming) => {
-                let (request, timeout_secs) = incoming.into_parts();
-                set_cpu_budget(timeout_secs * config.worker_threads as u64 + 30);
-                run_job(&request, config, &mut libs, pid)
+                let (work, timeout_secs) = incoming.into_parts();
+                set_cpu_budget(timeout_secs);
+                match work {
+                    Work::Ops(request) => run_job(&request, config, &mut libs, pid),
+                    Work::Run(r) => run_media(&mut libs, config, pid, |c| crate::run::run(&r, c)),
+                }
             }
             Err(e) => json!({ "ok": false, "error": format!("bad job: {e}") }),
         };
         jobs += 1;
         body["worker"] = json!({ "pid": pid, "jobs": jobs, "rss_kb": rss_kb(), "threads": threads(), "fds": fds() });
+        let retire = body["retire"] == json!(true);
         let mut text = serde_json::to_vec(&body).unwrap();
         text.push(b'\n');
-        if protocol.write_all(&text).and_then(|_| protocol.flush()).is_err() {
+        if protocol.write_all(&text).and_then(|_| protocol.flush()).is_err() || retire {
             break;
         }
     }
     std::process::exit(0)
 }
 
-/// RLIMIT_CPU counts the whole life of the process, so each job gets "used so far + its budget".
-fn set_cpu_budget(secs: u64) {
+/// A media call: the libraries, the call, then the fields that every answer has.
+fn run_media(libs: &mut Libraries, config: &Config, pid: u32, call: impl FnOnce(&Config) -> Value) -> Value {
+    let started = Instant::now();
+    let rss_before = reset_peak_rss();
+    let cpu_before = cpu_ms();
+    let mut body = match libs.vips(config) {
+        Ok(()) => {
+            libs.magick(config);
+            call(config)
+        }
+        Err(e) => json!({ "status": "retry", "code": "OPTIMIZATION_TRANSIENT_FAILURE", "retryable": true,
+                          "reason": "LIBRARY_FAILED", "message": e }),
+    };
+    body["ok"] = json!(true);
+    body["pid"] = json!(pid);
+    body["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+    body["mem"] = json!({ "rss_before_kb": rss_before, "peak_rss_kb": peak_rss_kb(), "cpu_ms": cpu_ms().saturating_sub(cpu_before) });
+    body["versions"] = json!(libs.versions);
+    body["log"] = json!(logcap::take());
+    body
+}
+
+/// RLIMIT_CPU counts the whole life of the process, so each job gets "used so far + its budget". The budget is
+/// only a backstop for a job that the server could not kill: the wall time × every CPU that the process can use,
+/// so it never ends a job before the server's time limit does. (It was the time × MMP_WORKER_THREADS, but FFmpeg's
+/// filter and decoder threads use more CPUs than that: a 4K Dolby Vision transcode got SIGXCPU.)
+fn set_cpu_budget(wall_secs: u64) {
+    let cpus = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(64);
+    let secs = wall_secs.saturating_mul(cpus).saturating_add(30);
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
         libc::getrusage(libc::RUSAGE_SELF, &mut usage);
@@ -189,19 +220,24 @@ fn run(op: &Op, input: &str, out: Option<&str>, config: &Config, libs: &mut Libr
     match op {
         Op::Probe => ff::probe(input),
         Op::Decodes { stream } => ff::decodes(input, stream),
-        Op::TranscodeMp4 { crf, preset, include_audio, audio_stream, max_short_side, .. } => ff::transcode_mp4(
-            input,
-            out()?,
-            &ff::Encode {
-                crf: *crf,
-                preset,
-                include_audio: *include_audio,
-                audio_stream: *audio_stream,
-                max_short_side: *max_short_side,
-                threads: config.worker_threads,
-            },
-        ),
-        Op::StoryMp4 { overlay, crop, crf, preset, include_audio, audio_stream, max_short_side, .. } => ff::story_mp4(
+        Op::TranscodeMp4 { crf, preset, include_audio, audio_stream, max_short_side, crop, trim, .. } => {
+            ff::transcode_mp4(
+                input,
+                out()?,
+                &ff::Encode {
+                    crf: *crf,
+                    preset,
+                    include_audio: *include_audio,
+                    audio_stream: *audio_stream,
+                    max_short_side: *max_short_side,
+                    threads: config.worker_threads,
+                    trim: *trim,
+                    canvas: ff::STORY_CANVAS,
+                },
+                *crop,
+            )
+        }
+        Op::StoryMp4 { overlay, crop, crf, preset, include_audio, audio_stream, max_short_side, trim, .. } => ff::story_mp4(
             input,
             overlay.as_deref(),
             *crop,
@@ -213,15 +249,17 @@ fn run(op: &Op, input: &str, out: Option<&str>, config: &Config, libs: &mut Libr
                 audio_stream: *audio_stream,
                 max_short_side: *max_short_side,
                 threads: config.worker_threads,
+                trim: *trim,
+                canvas: ff::STORY_CANVAS,
             },
         ),
         Op::RemuxMp4 { audio_stream, reencode_audio, audio_channels, .. } => {
-            ff::remux_mp4(input, out()?, *audio_stream, *reencode_audio, *audio_channels)
+            ff::remux_mp4(input, out()?, *audio_stream, *reencode_audio, *audio_channels, 2)
         }
-        Op::VideoThumbnail { cover_time_ms, .. } => ff::video_thumbnail(input, out()?, *cover_time_ms),
+        Op::VideoThumbnail { cover_time_ms, width, .. } => ff::video_thumbnail(input, out()?, *cover_time_ms, *width),
         Op::FirstFrame { .. } => ff::first_frame(input, out()?),
         Op::AnimatedWebp { width, quality, .. } => ff::animated_webp(input, out()?, *width, *quality),
-        Op::ImageWebp { .. } => ff::image_webp(input, out()?),
+        Op::ImageWebp { quality, .. } => ff::image_webp(input, out()?, *quality),
         Op::VipsHeader => {
             libs.vips(config)?;
             vips::header(input)

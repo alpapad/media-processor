@@ -24,8 +24,27 @@ manifest = json.load(open(os.path.join(MEDIA, "manifest.json")))
 overlays = sorted(f for f, m in manifest.items() if m.get("kind") == "png-alpha")
 
 
+# The service has no default for the caller's settings: these are the values that the ops used before (core's
+# CRF and preset of the time, all audio, no cap, a 320 thumbnail, WebP quality 75).
+OP_SETTINGS = {
+    "transcode_mp4": {"crf": 23, "preset": "veryfast", "include_audio": True, "max_short_side": 0},
+    "story_mp4": {"crf": 23, "preset": "veryfast", "include_audio": True, "max_short_side": 0},
+    "video_thumbnail": {"width": 320},
+    "image_webp": {"quality": 75},
+    "animated_webp": {"width": 0, "quality": 75},
+    "thumbnail": {"save": "", "import_srgb": False},
+}
+
+
+def with_settings(body):
+    """Adds the required settings that an op does not give."""
+    body = dict(body)
+    body["ops"] = [{**OP_SETTINGS.get(o["op"], {}), **o} for o in body.get("ops", [])]
+    return body
+
+
 def post(body):
-    data = json.dumps(body).encode()
+    data = json.dumps(with_settings(body)).encode()
     while True:
         req = urllib.request.Request(URL + "/v1/process", data, {"content-type": "application/json"})
         try:

@@ -1,6 +1,9 @@
 # API reference
 
-The source of truth is the code: `src/job.rs` (request, ops, defaults, time limits, path checks), `src/server.rs`
+This page is the low-level op API (`/v1/process`). The caller's main API is [media-api.md](media-api.md)
+(`/v1/media/run`, one call for each upload).
+
+The source of truth is the code: `src/job.rs` (request, ops, time limits, path checks), `src/server.rs`
 (endpoints, status codes, metrics), `src/worker.rs` (response), `src/ff.rs`, `src/vips.rs`, `src/magick.rs` (op
 results), `src/config.rs` (settings).
 
@@ -9,6 +12,7 @@ results), `src/config.rs` (settings).
 | Method and path | Answer |
 |---|---|
 | `POST /v1/process` | Runs one job: one input file and 1 to 16 ops. See below. |
+| `POST /v1/media/run` | One file, one call: the checks, every output and the uploads, with every rule in the request. See [media-api.md](media-api.md). |
 | `GET /health` | `{"ok": true, "version", "pid", "busy", "max_workers", "workers": [{"pid", "last": {"jobs", "rss_kb", "threads", "fds"}}]}`. `last` is what each worker reported after its last job. |
 | `GET /metrics` | Prometheus text. See [Metrics](#metrics). |
 
@@ -22,8 +26,9 @@ policy, and set `MMP_ROOT`.
   "input": "/data/in/video.mov",
   "ops": [
     {"op": "probe"},
-    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "audio_stream": 1, "max_short_side": 1080},
-    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500}
+    {"op": "transcode_mp4", "output": "/data/out/video.mp4", "crf": 28, "preset": "veryfast", "include_audio": true,
+     "audio_stream": 1, "max_short_side": 1080},
+    {"op": "video_thumbnail", "output": "/data/out/video.png", "cover_time_ms": 1500, "width": 320}
   ]
 }
 ```
@@ -47,17 +52,20 @@ Time limit: the request gets the sum of the limits of its ops, at most `MMP_MAX_
 
 ### Video (FFmpeg)
 
-| op | core method | Fields (default) | Limit |
+The caller's settings (CRF, preset, widths, quality, save options) are **required**: the service has no default for
+them. An optional field is shown with "optional".
+
+| op | core method | Fields | Limit |
 |---|---|---|---|
 | `probe` | `probeDimensionsAndRotation`, `probeVideo`, `decodableAudioCodecs` | — | 15 s |
 | `decodes` | `decodes` | `stream` (FFmpeg stream specifier, for example `0:a:0`) | 5 min |
-| `transcode_mp4` | `transcodeToMp4` | `output`, `crf` (23), `preset` (`veryfast`), `include_audio` (true), `audio_stream` (none), `max_short_side` (0 = no cap) | 20 min |
-| `story_mp4` | `transcodeStoryToMp4` | as `transcode_mp4`, plus `overlay` (path of a PNG) and `crop` (`left`, `top`, `width`, `height`, fractions 0..1) | 20 min |
-| `remux_mp4` | `remuxToMp4` | `output`, `audio_stream` (none), `reencode_audio` (false), `audio_channels` (none; above 2 gives a stereo downmix when re-encoded) | 5 min |
-| `video_thumbnail` | `makeVideoThumbnailPng` | `output`, `cover_time_ms` (none) | 2 min |
+| `transcode_mp4` | `transcodeToMp4` | `output`, `crf`, `preset`, `include_audio`, `max_short_side` (0 = no cap), `audio_stream` (optional), `crop` (optional), `trim` (optional, `start_ms`, `end_ms`) | 20 min |
+| `story_mp4` | `transcodeStoryToMp4` | as `transcode_mp4`, plus `overlay` (optional, path of a PNG); `crop` (optional) is `left`, `top`, `width`, `height`, fractions 0..1 | 20 min |
+| `remux_mp4` | `remuxToMp4` | `output`, `audio_stream` (optional), `reencode_audio` (optional, false), `audio_channels` (optional; above 2 gives a stereo downmix when re-encoded) | 5 min |
+| `video_thumbnail` | `makeVideoThumbnailPng` | `output`, `width`, `cover_time_ms` (optional) | 2 min |
 | `first_frame` | `extractFirstFramePng` | `output` | 2 min |
-| `animated_webp` | `transcodeAnimatedToWebp` | `output`, `width` (0 = source width), `quality` (75) | 5 min |
-| `image_webp` | `transcodeImageToWebp` | `output` | 2 min |
+| `animated_webp` | `transcodeAnimatedToWebp` | `output`, `width` (0 = source width), `quality` | 5 min |
+| `image_webp` | `transcodeImageToWebp` | `output`, `quality` | 2 min |
 
 **`probe`** result:
 - `format_name`, `duration_seconds`, `bit_rate`;
@@ -111,10 +119,10 @@ profiles (8.1, 8.4) use their HDR10 or HLG base layer directly. Details and limi
 
 ### Images
 
-| op | Library | core | Fields (default) | Limit |
+| op | Library | core | Fields | Limit |
 |---|---|---|---|---|
 | `vips_header` | libvips | `vipsheader` | — | 15 s |
-| `thumbnail` | libvips | `vips thumbnail` | `output`, `width`, `save` (save options, for example `Q=80,strip`), `import_srgb` (false) | 2 min |
+| `thumbnail` | libvips | `vips thumbnail` | `output`, `width`, `save` (save options, for example `Q=80,keep=none`; can be empty), `import_srgb` | 2 min |
 | `magick_normalize` | ImageMagick 7 | `MagickRunner` | `output`, `cap`, `jpeg_size` (a `jpeg:size` read hint) | 2 min |
 
 - **`vips_header`**: `width`, `height`, `bands`, `has_alpha`, `orientation` (EXIF, when present), `loader`.
