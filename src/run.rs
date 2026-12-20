@@ -137,6 +137,9 @@ pub struct Limits {
     pub max_pixels: Option<u64>,
     #[serde(deserialize_with = "nullable")]
     pub max_animation_pixels: Option<u64>,
+    /// The short side of the displayed picture (after rotation), for any media whose size is known.
+    #[serde(deserialize_with = "nullable")]
+    pub max_short_side: Option<u64>,
 }
 
 struct OutputSpec {
@@ -937,6 +940,12 @@ pub fn run(r: &RunRequest, config: &Config) -> Value {
             None => warnings.push("duration_unknown"),
         }
     }
+    let size = |k: &str| facts.get(k).and_then(Value::as_u64);
+    if let (Some(max), Some(w), Some(h)) = (plan.limits.max_short_side, size("width"), size("height")) {
+        if w.min(h) > max {
+            violations.push(json!({ "check": "max_short_side", "short_side": w.min(h), "max": max }));
+        }
+    }
     if let Some(h) = &header {
         let pixels = h.width as u64 * h.height as u64;
         if let (Some(max), false) = (plan.limits.max_pixels, animated) {
@@ -1643,7 +1652,8 @@ mod tests {
             "input": {"path": "/data/x"}, "max_input_bytes": 100, "time_limit_seconds": 60,
             "plans": [{"name": "p", "when": {"types": ["image/png"], "animated": null},
                        "limits": {"max_bytes": 100, "max_duration_ms": null, "duration_unknown": "pass",
-                                  "max_pixels": null, "max_animation_pixels": null},
+                                  "max_pixels": null, "max_animation_pixels": null,
+                                  "max_short_side": null},
                        "allow_edits": [], "outputs": outputs}]
         })
     }

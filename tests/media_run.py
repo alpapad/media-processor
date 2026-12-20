@@ -43,14 +43,16 @@ MASTER = {"width": 1920, "colour": "wide"}
 
 def core_plans(dest, limits=None, story=False, times=None):
     """core's upload checks and MediaOptimizationService, as plans. `dest(name, ext)` gives each destination."""
-    lim = dict(max_bytes=100 << 20, max_duration_ms=600_000, mp=100_000_000, mp_jpeg=256_000_000)
+    lim = dict(max_bytes=100 << 20, max_duration_ms=600_000, mp=100_000_000, mp_jpeg=256_000_000, short_side=2160)
     lim.update(limits or {})
     tl = dict(remux=60, transcode=100, thumbnail=30, nsfw=30)
     tl.update(times or {})
 
     def limits_of(max_pixels=None, max_animation_pixels=None, video=False):
         return {"max_bytes": lim["max_bytes"], "max_duration_ms": lim["max_duration_ms"] if video else None,
-                "duration_unknown": "pass", "max_pixels": max_pixels, "max_animation_pixels": max_animation_pixels}
+                "duration_unknown": "pass", "max_pixels": max_pixels, "max_animation_pixels": max_animation_pixels,
+                # not core's rule today: the 4K input limit of decisions.md ("Sizes")
+                "max_short_side": lim["short_side"] if video else None}
 
     def original(required=False, op=None):
         o = {"name": "original", "to": dest("original", None), "required": required, "time_limit_seconds": tl["remux"]}
@@ -289,6 +291,7 @@ def t_rejections():
                                   "aspect": [9, 16], "aspect_tolerance": 0.02}}, {}, ["overlay"]),
         ("cmyk.jpg", {"crop": {"left": 0, "top": 0, "width": 0.5, "height": 0.5, "min_side": 0.01, "edge_tolerance": 1e-6}}, {}, ["edit_not_allowed"]),
         ("orient6.jpg", {}, {"mp_jpeg": 1_000_000}, ["max_pixels"]),
+        ("base.mp4", {}, {"short_side": 100}, ["max_short_side"]),
         # every failure is listed, not only the first
         ("base.mp4", {"trim": {"start_ms": 1000, "end_ms": 1050, "end_tolerance_ms": 200, "min_span_ms": 100}},
          {"max_bytes": 1000}, ["max_bytes", "trim"]),

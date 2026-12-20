@@ -24,6 +24,7 @@ service needs nothing else.
 | `INVALID_OVERLAY` (PNG, 4096 px, 9:16 ± 2 %, size) | `edits.overlay.max_side`, `aspect`, `aspect_tolerance`, `max_bytes`. |
 | `VIDEO_TOO_LONG` on the trimmed span, an unknown length passes | `max_duration_ms`, `duration_unknown: "pass"`. |
 | `TOO_MANY_PIXELS` (100 MP, JPEG 256 MP) | `max_pixels` of each still plan (the JPEG plan has its own); `max_animation_pixels` of the animated WebP plan (all frames). |
+| Not in core today: videos above 4K (short side over 2160) | `max_short_side: 2160` of the video plan: `{"check": "max_short_side"}`. Agreed on 2026-12-20 (decisions.md, "Sizes"); core must add it when it builds the request. |
 | The clean original (`JpegMetadataStripper` and the others) | Output `original`: `strip_metadata`, not required (core stores the upload when cleaning fails). |
 | HEIC/HEIF: the clean original is a JPEG at 90 | Output `original` of the `heic` plan: `image`, `colour: keep`, `format: jpeg`, `quality: 90`, `keep_icc`; required, because the photo outputs are made `from` it, as core optimises the stored JPEG. |
 | `VideoRemuxPolicy` (MP4/MOV, H.264 baseline to high, level 4.2, yuv420p, SDR tags, short side 1080, 60.5 fps, 8 Mb/s; AAC-LC with at most 2 channels, else the audio is encoded) | The `if` of the two `remux` items of `optimal`. |
@@ -53,7 +54,7 @@ Signed URLs and the limits of the uploader are placeholders.
  "edits": {"trim": {"start_ms": 1200, "end_ms": null, "end_tolerance_ms": 200, "min_span_ms": 100}, "cover_ms": 3000},
  "plans": [
   {"name": "video", "when": {"types": ["video/mp4", "video/quicktime", "video/x-msvideo", "video/webm", "video/x-matroska", "video/x-flv", "video/x-ms-wmv", "video/3gpp", "video/x-m4v"], "animated": null},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": 180000, "duration_unknown": "pass", "max_pixels": null, "max_animation_pixels": null},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": 180000, "duration_unknown": "pass", "max_pixels": null, "max_animation_pixels": null, "max_short_side": 2160},
    "allow_edits": ["trim", "crop", "overlay", "cover"],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": false, "time_limit_seconds": 300, "op": "strip_metadata"},
@@ -66,7 +67,7 @@ Signed URLs and the limits of the uploader are placeholders.
     {"name": "nsfw", "to": {"url": "<signed PUT of nsfw>"}, "required": false, "time_limit_seconds": 120, "op": "sample_frames", "size": 224, "count": 10, "interval_seconds": 3, "append": ["thumbnail"], "append_only_if_sampled": true, "from": "optimal", "method": "slots"}
    ]},
   {"name": "animated image/gif", "when": {"types": ["image/gif"], "animated": true},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": null, "max_animation_pixels": null},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": null, "max_animation_pixels": null, "max_short_side": null},
    "allow_edits": [],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": false, "time_limit_seconds": 300, "op": "strip_metadata"},
@@ -75,7 +76,7 @@ Signed URLs and the limits of the uploader are placeholders.
     {"name": "nsfw", "to": {"url": "<signed PUT of nsfw>"}, "required": false, "time_limit_seconds": 120, "op": "sample_frames", "size": 224, "count": 10, "interval_seconds": 3, "append": [], "append_only_if_sampled": false, "method": "spread"}
    ]},
   {"name": "animated image/webp", "when": {"types": ["image/webp"], "animated": true},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": null, "max_animation_pixels": 100000000},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": null, "max_animation_pixels": 100000000, "max_short_side": null},
    "allow_edits": [],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": false, "time_limit_seconds": 300, "op": "strip_metadata"},
@@ -84,7 +85,7 @@ Signed URLs and the limits of the uploader are placeholders.
     {"name": "nsfw", "to": {"url": "<signed PUT of nsfw>"}, "required": false, "time_limit_seconds": 120, "op": "sample_frames", "size": 224, "count": 10, "interval_seconds": 3, "append": [], "append_only_if_sampled": false, "method": "spread"}
    ]},
   {"name": "heic", "when": {"types": ["image/heic", "image/heif"], "animated": null},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 100000000, "max_animation_pixels": null},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 100000000, "max_animation_pixels": null, "max_short_side": null},
    "allow_edits": [],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": true, "time_limit_seconds": 300, "op": "image", "width": null, "master": null, "colour": "keep", "format": "jpeg", "quality": 90, "lossless": false, "alpha": "keep", "background": [255, 255, 255], "keep_icc": true, "fallback_decoder": null},
@@ -93,7 +94,7 @@ Signed URLs and the limits of the uploader are placeholders.
     {"name": "nsfw", "to": {"url": "<signed PUT of nsfw>"}, "required": false, "time_limit_seconds": 120, "op": "sample_frames", "size": 224, "count": 10, "interval_seconds": 3, "append": [], "append_only_if_sampled": false, "from": "thumbnail", "method": "single"}
    ]},
   {"name": "jpeg", "when": {"types": ["image/jpeg"], "animated": false},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 256000000, "max_animation_pixels": null},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 256000000, "max_animation_pixels": null, "max_short_side": null},
    "allow_edits": [],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": false, "time_limit_seconds": 300, "op": "strip_metadata"},
@@ -102,7 +103,7 @@ Signed URLs and the limits of the uploader are placeholders.
     {"name": "nsfw", "to": {"url": "<signed PUT of nsfw>"}, "required": false, "time_limit_seconds": 120, "op": "sample_frames", "size": 224, "count": 10, "interval_seconds": 3, "append": [], "append_only_if_sampled": false, "from": "thumbnail", "method": "single"}
    ]},
   {"name": "png or webp", "when": {"types": ["image/png", "image/webp"], "animated": false},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 100000000, "max_animation_pixels": null},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 100000000, "max_animation_pixels": null, "max_short_side": null},
    "allow_edits": [],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": false, "time_limit_seconds": 300, "op": "strip_metadata"},
@@ -117,7 +118,7 @@ Signed URLs and the limits of the uploader are placeholders.
     {"name": "nsfw", "to": {"url": "<signed PUT of nsfw>"}, "required": false, "time_limit_seconds": 120, "op": "sample_frames", "size": 224, "count": 10, "interval_seconds": 3, "append": [], "append_only_if_sampled": false, "from": "thumbnail", "method": "single"}
    ]},
   {"name": "gif", "when": {"types": ["image/gif"], "animated": false},
-   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 100000000, "max_animation_pixels": null},
+   "limits": {"max_bytes": 188743680, "max_duration_ms": null, "duration_unknown": "pass", "max_pixels": 100000000, "max_animation_pixels": null, "max_short_side": null},
    "allow_edits": [],
    "outputs": [
     {"name": "original", "to": {"url": "<signed PUT of original>"}, "required": false, "time_limit_seconds": 300, "op": "strip_metadata"},

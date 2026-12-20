@@ -106,7 +106,7 @@ A **destination** is one of:
   "name": "video",
   "when": {"types": ["video/mp4", "video/quicktime"], "animated": null},
   "limits": {"max_bytes": 188743680, "max_duration_ms": 180000, "duration_unknown": "pass",
-             "max_pixels": null, "max_animation_pixels": null},
+             "max_pixels": null, "max_animation_pixels": null, "max_short_side": 2160},
   "allow_edits": ["trim", "crop", "overlay", "cover"],
   "outputs": ["...see Outputs..."]
 }
@@ -122,6 +122,7 @@ A **destination** is one of:
 | `limits.duration_unknown` | yes | `pass` or `reject`: when a length limit is set and the length is not known. `pass` adds the warning `duration_unknown`. |
 | `limits.max_pixels` | yes, may be null | Width × height of a still image above this: refused before any decode. When the header cannot be read, the check passes (ImageMagick's limits of `fallback_decoder` still apply). |
 | `limits.max_animation_pixels` | yes, may be null | Width × height × frames of an animated WebP above this: refused (libvips holds every frame at once). |
+| `limits.max_short_side` | yes, may be null | The shorter of the displayed width and height (after rotation) above this: refused before any processing. Any media whose size is known: the probe for a video, the header for an image. When the size is not known, the check passes. 2160 allows 4K and refuses 8K. |
 | `allow_edits` | yes | The edits that this plan accepts: `trim`, `crop`, `overlay`, `cover`. A trim, crop or overlay in the request that is not here is a violation (`edit_not_allowed`). |
 | `outputs` | yes | In order. |
 
@@ -305,7 +306,7 @@ For each skipped item, the answer gives the first condition that failed and the 
 
 - `violations`: every failed check, in no order. Each has `check` and the values found: `empty`, `type` (`type`),
   `max_bytes` (`bytes`, `max`), `max_duration_ms` (`duration_ms`, `max`), `duration_unknown`, `max_pixels`
-  (`pixels`, `max`), `max_animation_pixels` (`pixels`, `frames`, `max`), `edit_not_allowed` (`edit`), `trim`,
+  (`pixels`, `max`), `max_animation_pixels` (`pixels`, `frames`, `max`), `max_short_side` (`short_side`, `max`), `edit_not_allowed` (`edit`), `trim`,
   `crop`, `overlay` (`message`). After `type` (no plan), only `empty` can be with it.
 - `error`: `{"output", "kind", "message", "http_status"}`. `kind`: `download` (the input or the overlay, with the
   HTTP status when the server answered), `too_large` (the download passed `max_input_bytes`), `media` (the file

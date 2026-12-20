@@ -51,10 +51,9 @@ Each claim about core or about the service has a tag:
 | **Input: at most 4K.** A video whose short edge is above 2160 px (8K) is rejected before any processing. | The cost grows with the pixels. Transcode to 1080, CPU seconds for each second of video: 1080p 1.75, 4K 4.85, 8K 16.9; peak RSS 489, 862 and 1,407 MB. At 8K, a full-size output and `first_frame` fail with "Memory allocation error" under the 3 GB limit of a worker. Most phones record at most 4K. A clear rejection at upload is better than a timeout or an out-of-memory error later. | measured (see [results.md](results.md), Memory) |
 | **The limit is in core's request, not in the service.** core sends the value; the service only checks it and lists the violation. | The service has no business rules (see "The media call"). | design |
 
-Not done yet: the `/v1/media/run` contract has no resolution limit for videos. `limits.max_pixels` applies only to
-still images (the `vips` header); a video plan has only `max_bytes` and `max_duration_ms`. A new limit is needed,
-for example `limits.max_short_side` checked against the probe's display size, with core sending 2160. core today has
-no resolution limit on uploads either, only sizes in bytes.
+The contract has `limits.max_short_side` (checked against the displayed size from the probe or the image header;
+violation `max_short_side`). core must send 2160 in the video plan: core today has no resolution limit on uploads,
+only sizes in bytes. The request in [media-run-core.md](media-run-core.md) and the test send it.
 
 ## Differences from core
 
@@ -145,4 +144,4 @@ files; with MinIO (signatures checked) and fake-gcs-server (signatures not check
   before colour). Fix it in the core backend too? (No answer yet.)
 - How many workers and how much memory for each pod? This depends on the throughput test and on the production
   video sizes.
-- Must the service handle 8K sources at full size? Decided 2026-12-20: no, inputs are limited to 4K (see "Sizes"); the limit for videos is not in the contract yet.
+- Must the service handle 8K sources at full size? Decided 2026-12-20: no, inputs are limited to 4K (see "Sizes", `limits.max_short_side`).
